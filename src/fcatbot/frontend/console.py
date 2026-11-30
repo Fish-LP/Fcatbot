@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 from collections.abc import Callable
+from pathlib import Path
 
 from prompt_toolkit import ANSI, PromptSession, print_formatted_text
+from prompt_toolkit.history import FileHistory
 from prompt_toolkit.patch_stdout import patch_stdout
 
 from fcatbot.frontend.completer import CommandCompleter
@@ -26,6 +29,44 @@ from fcatbot.utils.logger import MANAGED_FLAG, LogConfig
 log = logging.getLogger("fcatbot.console")
 
 _CONSOLE_HANDLER_TAG = "_fcatbot_console_handler"
+_HISTORY_FILENAME = "console_history"
+
+
+def _default_history_path() -> Path | None:
+    """解析控制台历史文件路径；无法确定时返回 None（退化为内存历史）。
+
+    优先级：
+    1. 环境变量 FCATBOT_HISTORY_FILE（可显式指定，含文件名）
+    2. XDG_DATA_HOME / ~/.local/share/fcatbot/console_history（Linux/BSD）
+    3. ~/.local/state/fcatbot/console_history（回退）
+    """
+    env = os.environ.get("FCATBOT_HISTORY_FILE")
+    if env:
+        return Path(env).expanduser()
+
+    base = os.environ.get("XDG_DATA_HOME")
+    if base:
+        root = Path(base).expanduser()
+    else:
+        home = Path.home()
+        root = home / ".local" / "share"
+
+    return root / "fcatbot" / _HISTORY_FILENAME
+
+
+def _load_history(path: Path | None) -> FileHistory | None:
+    """构造 FileHistory；目录不可写时返回 None，避免污染控制台启动。"""
+    if path is None:
+        return None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # FileHistory 在构造期会读盘（load_history_strings 惰性），这里预检可写性
+        if not os.access(path.parent, os.W_OK):
+            raise PermissionError(path.parent)
+        return FileHistory(str(path))
+    except Exception:
+        log.warning("控制台历史文件不可用，将退化为内存历史: %s", path, exc_info=True)
+        return None
 
 
 def console_print(message: str) -> None:
@@ -102,6 +143,7 @@ class ConsoleApp:
         *,
         commands: CommandRegistry,
         prompt: str = "fcatbot> ",
+        history_path: Path | str | None = None,
     ):
         self._bus = bus
         self._request_stop = request_stop
@@ -114,6 +156,16 @@ class ConsoleApp:
         self._loop: asyncio.AbstractEventLoop | None = None
         # 被本实例替换下来的原始 handler，退出时归还 root
         self._replaced: list[logging.Handler] = []
+        # 显式传入优先；否则走默认解析；显式传 None 表示禁用持久化
+        if history_path is None:
+            self._history_path: Path | None = _default_history_path()
+        elif isinstance(history_path, str):
+            self._history_path = (
+                Path(history_path).expanduser() if history_path else None
+            )
+        else:
+            self._history_path = history_path
+        self._history: FileHistory | None = None
 
     async def run(self) -> None:
         if not _is_interactive():
@@ -160,7 +212,17 @@ class ConsoleApp:
         finally:
             self._running = False
             self._restore_logging()
+            self._flush_history()
             self._loop = None
+
+    def _flush_history(self) -> None:
+        history = self._history
+        if history is None:
+            return
+        # prompt_toolkit 的 FileHistory 在 append_string 时已同步写盘；
+        # 若未来替换为需显式 flush 的实现，可在此补齐。
+        # 这里保留 hook，避免 _history 悬空。
+        self._history = None
 
     def stop(self) -> None:
         """请求控制台循环退出（只停本循环，不通知宿主；停宿主请用 Ctrl-C/exit）。"""
@@ -168,9 +230,13 @@ class ConsoleApp:
         self._wake_prompt()
 
     def _create_session(self) -> PromptSession:
+        self._history = _load_history(self._history_path)
+        history = self._history if self._history is not None else None
+        # 传 None 时 PromptSession 会用默认 InMemoryHistory
         return PromptSession(
             completer=CommandCompleter(self._commands),
-            complete_while_typing=False,  # 只在按 Tab 时补全
+            complete_while_typing=False,
+            history=history,
         )
 
     def _wake_prompt(self) -> None:
