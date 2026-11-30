@@ -585,7 +585,7 @@ class FcatbotApp:
         log.info("Plugin dirs: %s", self._plugin_dirs)
 
         self._bus.start()
-        self._admin.register()  # 先注册框架命令
+        self._admin.register()
         command_subscription = self._bus.subscribe(
             "console.command", self._dispatch_console_command, priority=100
         )
@@ -596,11 +596,25 @@ class FcatbotApp:
             commands=self._commands,
         )
         console_task = asyncio.create_task(self._console.run(), name="console")
+
+        # 语义变更：ws_ready 从"transport 已就绪"改为"允许 _ws_loop 建立连接"。
+        # _ws_loop 会在自己协程里先 await 这个 event，再启动 transport，
+        # 从而保证 transport 的连接晚于 integration.start_all()。
         self.ws_ready = asyncio.Event()
         ws_task = asyncio.create_task(self._ws_loop(), name="ws")
-        await self.ws_ready.wait()
 
+        # ---- 插件发现 ----
         plugin_classes = self._loader.discover()
+        # 把 loader 记录的失败打到控制台/日志，不要让错误"只存在于对象属性里"
+        if self._loader.last_result and self._loader.last_result.errors:
+            for err in self._loader.last_result.errors:
+                log.error("插件加载失败: %s", err)
+            if not plugin_classes:
+                log.error(
+                    "所有插件都加载失败，宿主将以无插件状态继续运行；"
+                    "请检查上面的错误日志"
+                )
+
         self._discovered_plugins = {
             cls.name: cls for cls in plugin_classes if getattr(cls, "name", None)
         }
@@ -616,7 +630,13 @@ class FcatbotApp:
             log.warning("No plugins discovered in %s", self._plugin_dirs)
 
         # 异步生命周期: on_load → 装配（订阅/命令）→ on_enable
-        await self._integration.start_all()
+        try:
+            await asyncio.wait_for(self._integration.start_all(), timeout=30)
+        except TimeoutError:
+            log.error("插件装配超过 30s 未完成，继续启动（可能部分插件未装配）")
+
+        # 此时适配器插件已订阅 raw.*，可以安全放行 transport 建立连接了
+        self.ws_ready.set()
 
         log.info(
             "Registered services: %s",
@@ -628,16 +648,12 @@ class FcatbotApp:
         )
 
         try:
-            # WebUI 启动放在 try 内: 任何异常都不会泄漏上面的两个任务，
-            # 且会走到 finally 完成 clean shutdown。
             if self._webui_config.get("enabled"):
                 await self._start_webui()
 
             log.info("Fcatbot started. Type 'help' for available commands.")
             await self._stop_event.wait()
         finally:
-            # stop() 会唤醒阻塞在 prompt_async 上的控制台循环，
-            # 让它自己收尾（还原日志 handler）而不是被 cancel 打断。
             self._console.stop()
             if self._transport:
                 await self._transport.stop()
@@ -812,46 +828,41 @@ class FcatbotApp:
     async def _ws_loop(self) -> None:
         """连接后端（过渡实现）: 驱动 ``transport`` 配置选定的**真实连接件**。
 
-        取代此前模拟发布 ``sdk.raw`` 的假循环: WS 后端 =
-        :class:`ForwardWebSocketTransport`（收到帧发布 ``raw.ws.*``）。
-        本期仅打通 WS（``transport.mode: forward_ws``）；HTTP 连接件走同一入口，
-        M4 适配器插件落地后由插件接管。
-
-        在本协程（``ws_task``）内启停连接件:
-        - 启动时机晚于 ``integration.start_all()``（此时适配器插件已订阅 ``raw.*``，
-          不会丢弃首帧）；
-        - 收到停止信号 / 任务被取消时负责 ``stop()``（``_cleanup`` 另有一道幂等兜底）；
-        - ``transport.start()`` 抛出的异常在此捕获并记录——宿主继续运行，
-          连接件内部的重连逻辑负责其运行期恢复。
+        - 先 ``await self.ws_ready``：由 ``run()`` 在 ``integration.start_all()``
+        之后 set，保证适配器插件已经订阅了 ``raw.*``，不会丢首帧；
+        - 然后启动 transport，并在其内部自行重连；
+        - transport 卡在 ``start()`` / 死锁 / 异常都不再影响 ``run()``。
         """
-        transport = self._transport
         try:
-            if transport is None:
-                log.info("未配置连接件（transport.mode = none），连接后端未启动")
-                return
+            await self.ws_ready.wait()
+        except asyncio.CancelledError:
+            raise
 
+        transport = self._transport
+        if transport is None:
+            log.info("未配置连接件（transport.mode = none），连接后端未启动")
+            return
+
+        try:
+            await transport.start()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("连接后端启动失败: %s", transport)
+            return
+
+        log.info("连接后端已启动: %s", transport)
+        try:
+            await self._stop_event.wait()
+        finally:
             try:
-                await transport.start()
+                await transport.stop()
             except asyncio.CancelledError:
                 raise
             except Exception:
-                log.exception("连接后端启动失败: %s", transport)
-                return
-
-            log.info("连接后端已启动: %s", transport)
-            try:
-                await self._stop_event.wait()
-            finally:
-                try:
-                    await transport.stop()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    log.exception("连接件停止失败: %s", transport)
-                else:
-                    log.info("连接后端已停止: %s", transport)
-        finally:
-            self.ws_ready.set()
+                log.exception("连接件停止失败: %s", transport)
+            else:
+                log.info("连接后端已停止: %s", transport)
 
 
 # ==================== CLI ====================
@@ -861,7 +872,6 @@ class FcatbotApp:
 
 
 def _run_host(args: argparse.Namespace) -> int:
-    """启动 Fcatbot 宿主（原 ``fcatbot`` 行为，缺省子命令）。"""
     setup_logging(
         LogConfig(console_level=logging.DEBUG if args.debug else logging.INFO)
     )
@@ -870,6 +880,9 @@ def _run_host(args: argparse.Namespace) -> int:
         asyncio.run(app.run())
     except KeyboardInterrupt:
         log.info("Interrupted")
+    except Exception:
+        log.exception("Fcatbot 运行期异常，宿主退出")
+        return 1
     finally:
         shutdown_logging()
     return 0
