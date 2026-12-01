@@ -103,6 +103,7 @@
     <nav class="tabs">
       <div class="tab" data-tab="config">配置</div>
       <div class="tab active" data-tab="console">控制台</div>
+      <div class="tab" data-tab="pages" id="tab-pages" hidden>页面</div>
     </nav>
 
     <section class="panel" id="panel-config">
@@ -178,6 +179,16 @@
         </div>
       </div>
     </section>
+
+    <section class="panel" id="panel-pages">
+      <div class="pages-layout">
+        <aside class="pages-nav" id="pages-nav"></aside>
+        <div class="pages-frame-wrap">
+          <iframe id="pages-frame" class="pages-frame" title="插件页面"></iframe>
+          <div class="pages-empty" id="pages-empty">暂无插件页面</div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <div class="status" id="status"></div>
@@ -233,6 +244,9 @@
         theme: 'dark',
         pluginFilter: '',
         configBaseline: '',
+        pages: [],
+        currentPageUrl: null,
+        pagesSig: '',
       };
 
       const $pluginList = document.getElementById('plugin-list');
@@ -248,6 +262,10 @@
       const $status = document.getElementById('status');
       const $logoutBtn = document.getElementById('logout-btn');
       const $rescanBtn = document.getElementById('rescan-btn');
+      const $tabPages = document.getElementById('tab-pages');
+      const $pagesNav = document.getElementById('pages-nav');
+      const $pagesFrame = document.getElementById('pages-frame');
+      const $pagesEmpty = document.getElementById('pages-empty');
 
       const $searchBar = document.getElementById('search-bar');
       const $searchInput = document.getElementById('search-input');
@@ -646,6 +664,9 @@
           if (tab.dataset.tab === 'console') {
             updateScrollBtn();
           }
+          if (tab.dataset.tab === 'pages') {
+            loadPages();
+          }
         });
       });
 
@@ -863,6 +884,7 @@
 
           state.pluginSig = '';
           await loadPlugins();
+          await loadPages();
         } catch (e) {
           if (authRedirectInFlight) return;
           if (toggleEl) toggleEl.classList.toggle('on', !enabled);
@@ -916,6 +938,7 @@
           );
           state.pluginSig = '';
           await loadPlugins();
+          await loadPages();
         } catch (e) {
           if (authRedirectInFlight) return;
           setStatus('重扫描失败: ' + e.message, true);
@@ -931,6 +954,96 @@
         '扫描 plugins/ 目录，加载新增插件、移除已删除插件。\n不会改变任何插件的启用状态。',
         'info'
       );
+
+      /* =========================================================
+         插件页面
+         ========================================================= */
+      async function loadPages() {
+        if (authRedirectInFlight) return;
+        try {
+          const res = await apiFetch('/api/pages');
+          const data = await res.json();
+
+          const pages = data.pages || [];
+          const sig = JSON.stringify(pages.map(p => [p.plugin, p.title, p.url]));
+
+          $tabPages.hidden = pages.length === 0;
+          if ($tabPages.hidden && $tabPages.classList.contains('active')) {
+            document.querySelector('.tab[data-tab="console"]').click();
+          }
+          state.pages = pages;
+
+          if (sig !== state.pagesSig || !state.currentPageUrl) {
+            state.pagesSig = sig;
+            renderPagesNav();
+          }
+
+          syncPageSelection();
+        } catch (_) { }
+      }
+
+      function syncPageSelection() {
+        if (!state.currentPageUrl) return;
+        const exists = state.pages.some(p => p.url === state.currentPageUrl);
+        if (!exists) clearPageSelection();
+      }
+
+      function clearPageSelection() {
+        state.currentPageUrl = null;
+        $pagesFrame.src = 'about:blank';
+        $pagesEmpty.hidden = false;
+        $pagesNav.querySelectorAll('.pages-nav-item').forEach(el => {
+          el.classList.remove('active');
+        });
+      }
+
+      function renderPagesNav() {
+        const pages = state.pages || [];
+
+        $pagesNav.innerHTML = '';
+        $pagesEmpty.hidden = pages.length > 0;
+
+        if (!pages.length) {
+          if ($pagesFrame.getAttribute('src')) $pagesFrame.src = 'about:blank';
+          return;
+        }
+
+        const frag = document.createDocumentFragment();
+        for (const page of pages) {
+          const title = page.title || page.plugin || page.url;
+          const sub = page.plugin || '';
+
+          const item = document.createElement('div');
+          item.className = 'pages-nav-item';
+          item.dataset.url = page.url;
+          if (page.url === state.currentPageUrl) item.classList.add('active');
+          if (page.description) item.title = page.description;
+
+          item.innerHTML =
+            `<span class="pages-nav-title">${escapeHtml(title)}</span>` +
+            (sub && sub !== title
+              ? `<span class="pages-nav-sub">${escapeHtml(sub)}</span>`
+              : '');
+
+          item.addEventListener('click', () => selectPage(page.url, item));
+          frag.appendChild(item);
+        }
+        $pagesNav.appendChild(frag);
+      }
+
+      function selectPage(url, item) {
+        if (!url) return;
+
+        if (state.currentPageUrl !== url) {
+          state.currentPageUrl = url;
+          $pagesFrame.src = url;
+        }
+        $pagesEmpty.hidden = true;
+
+        $pagesNav.querySelectorAll('.pages-nav-item').forEach(el => {
+          el.classList.toggle('active', item ? el === item : el.dataset.url === url);
+        });
+      }
 
       /* =========================================================
          配置同步 / 脏检查 / 按钮加载态
@@ -1923,6 +2036,7 @@
       loadHistory();
       loadCommands();
       loadPlugins();
+      loadPages();
       connectWs();
       setInterval(loadPlugins, 10000);
     })();

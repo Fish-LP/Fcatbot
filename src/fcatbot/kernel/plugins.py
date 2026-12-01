@@ -788,6 +788,22 @@ class FcatbotPlugin(BasePlugin):
 
     # ==================== 可选 · Web / 前端 / 健康检查 / 迁移 ====================
 
+    def get_webui(self) -> Any | None:
+        """返回要挂载到 WebUI 的页面集合。可选。
+
+        返回 :class:`fcatbot.webui.contract.WebUIPages` 实例即可声明可视化页面、
+        HTTP 路由与静态资源（页面挂载在 ``/plugin/<插件名>/...`` 下，沿用 WebUI
+        登录鉴权）；无页面时返回 ``None``（默认）。
+
+        说明:
+
+        - 由 WebUI 在请求 / 拉取导航时调用，**必须同步且快速**；异步副作用请放到
+          :meth:`on_enable` 等生命周期钩子中。
+        - 仅在插件处于活跃（已启用）状态时才会被调用；每次启用 / 重载都会得到
+          新实例，因此构建结果天然随实例失效。
+        """
+        return None
+
     def get_routes(self) -> list:
         """返回要挂载的 FastAPI 路由器。可选。
 

@@ -235,3 +235,4 @@ plugkit*.zip
 AIdocs
 tests/adapter/*
 diff.txt
+tests/test_history_webui.py

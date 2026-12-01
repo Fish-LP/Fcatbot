@@ -442,6 +442,91 @@ body,
   position: relative;
 }
 
+/* ---------- 插件页面 ---------- */
+.pages-layout {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.pages-nav {
+  width: 220px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+  overflow-y: auto;
+  padding: 8px;
+}
+
+.pages-nav-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color .1s linear, color .1s linear;
+}
+
+.pages-nav-item:hover {
+  background: var(--surface-2);
+}
+
+.pages-nav-item.active {
+  background: var(--accent-soft);
+}
+
+.pages-nav-item .pages-nav-title {
+  font-size: 13px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pages-nav-item.active .pages-nav-title {
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.pages-nav-item .pages-nav-sub {
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pages-frame-wrap {
+  flex: 1;
+  position: relative;
+  min-width: 0;
+  display: flex;
+}
+
+.pages-frame {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--surface);
+}
+
+.pages-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  font-size: 13px;
+}
+
+.pages-empty[hidden] {
+  display: none;
+}
+
 /* ---------- 配置面板 ---------- */
 .toolbar {
   display: flex;

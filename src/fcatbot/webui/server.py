@@ -27,7 +27,9 @@
   PUT  /api/plugins/{name}/config     保存 YAML
   POST /api/plugins/{name}/reload     重载插件
   GET  /api/commands                  命令列表
+  GET  /api/pages                     插件挂载的可视化页面清单
   GET  /api/console                   WebSocket 控制台
+  GET  /plugin/{name}[/...]           插件挂载的页面 / 路由 / 静态资源
 """
 
 from __future__ import annotations
@@ -47,6 +49,8 @@ from typing import Any
 
 import yaml
 from aiohttp import WSMsgType, web
+
+from fcatbot.webui.contract import WebUIPages
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -133,7 +137,11 @@ _ROUTES: tuple[tuple[str, str, str], ...] = (
     ("PUT", "/api/plugins/{name}/config", "_api_put_config"),
     ("POST", "/api/plugins/{name}/reload", "_api_reload"),
     ("GET", "/api/commands", "_api_commands"),
+    ("GET", "/api/pages", "_api_pages"),
     ("GET", "/api/console", "_ws_console"),
+    # 插件挂载的页面 / 路由 / 静态资源（动态分派到活跃插件）
+    ("*", "/plugin/{name}", "_plugin_page"),
+    ("*", "/plugin/{name}/{tail:.*}", "_plugin_page"),
 )
 
 
@@ -337,11 +345,11 @@ class WebUI:
 
     # ==================== 生命周期 ====================
 
-    async def start(self) -> None:
-        self._loop = asyncio.get_running_loop()
+    def _build_web_app(self) -> web.Application:
+        """构造 aiohttp 应用（中间件 + 路由 + 静态资源）。
 
-        # 静默 aiohttp 的 access 日志
-        logging.getLogger("aiohttp.access").setLevel(self._access_log_level)
+        抽成独立方法便于测试直接复用，无需真正监听端口。
+        """
 
         @web.middleware
         async def auth_middleware(request: web.Request, handler):
@@ -355,6 +363,26 @@ class WebUI:
 
         # ---- 静态资源（static/css/*.css 等） ----
         web_app.router.add_static("/static", STATIC_DIR, name="static")
+
+        # 让浏览器每次重新验证静态资源（命中 ETag/Last-Modified 时仍走 304），
+        # 避免升级后继续使用旧版 CSS/JS 导致界面错乱。
+        async def _revalidate_static(
+            request: web.Request, response: web.StreamResponse
+        ) -> None:
+            if request.path.startswith("/static/"):
+                response.headers.setdefault("Cache-Control", "no-cache")
+
+        web_app.on_response_prepare.append(_revalidate_static)
+
+        return web_app
+
+    async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
+
+        # 静默 aiohttp 的 access 日志
+        logging.getLogger("aiohttp.access").setLevel(self._access_log_level)
+
+        web_app = self._build_web_app()
 
         self._runner = web.AppRunner(web_app)
         await self._runner.setup()
@@ -894,6 +922,127 @@ class WebUI:
                 ]
             }
         )
+
+    # ==================== 插件页面 ====================
+
+    def _active_plugin(self, name: str):
+        """按插件类属性 ``name`` 查找当前活跃实例。"""
+        try:
+            plugins = self._app._pm.get_active_plugins()
+        except Exception:
+            log.exception("读取活跃插件失败")
+            return None
+        for plugin in plugins:
+            if getattr(plugin, "name", None) == name:
+                return plugin
+        return None
+
+    def _webui_pages_for(self, plugin) -> WebUIPages | None:
+        """获取插件声明的页面集合（按实例缓存）。
+
+        插件实例每次启用 / 重载都会是全新对象，缓存随实例失效。
+        ``get_webui()`` 抛异常只记录日志并视为无页面，不影响 WebUI 其余功能。
+        """
+        if getattr(plugin, "_fcatbot_webui_built", False):
+            return getattr(plugin, "_fcatbot_webui_pages", None)
+
+        name = getattr(plugin, "name", "?")
+        pages: WebUIPages | None = None
+        try:
+            result = plugin.get_webui()
+        except Exception:
+            log.exception("插件 %s 构建 WebUI 页面失败", name)
+        else:
+            if result is None or isinstance(result, WebUIPages):
+                pages = result
+            else:
+                log.warning(
+                    "插件 %s 的 get_webui() 返回了非 WebUIPages 对象: %r",
+                    name,
+                    type(result),
+                )
+
+        try:
+            plugin._fcatbot_webui_pages = pages  # type: ignore[attr-defined]
+            plugin._fcatbot_webui_built = True  # type: ignore[attr-defined]
+        except AttributeError:
+            # 极少数使用 __slots__ 的实例无法缓存；退化为每次调用重新构建。
+            log.debug("插件 %s 实例不支持页面缓存", name)
+        return pages
+
+    async def _api_pages(self, request: web.Request) -> web.Response:
+        """返回活跃插件挂载的可视化页面清单（供前端导航使用）。"""
+        try:
+            plugins = list(self._app._pm.get_active_plugins())
+        except Exception:
+            log.exception("读取活跃插件失败")
+            plugins = []
+
+        items: list[dict[str, Any]] = []
+        for plugin in plugins:
+            name = getattr(plugin, "name", None)
+            if not name:
+                continue
+            pages = self._webui_pages_for(plugin)
+            if pages is None:
+                continue
+            for page in pages.pages:
+                if not page.nav:
+                    continue
+                items.append(
+                    {
+                        "plugin": name,
+                        "title": page.title,
+                        "path": page.path,
+                        "url": f"/plugin/{name}/{page.path}",
+                        "description": page.description,
+                        "icon": page.icon,
+                        "order": page.order,
+                    }
+                )
+
+        items.sort(key=lambda d: (d["order"], d["plugin"], d["title"]))
+        return web.json_response({"pages": items})
+
+    async def _plugin_page(self, request: web.Request) -> web.StreamResponse:
+        """把 ``/plugin/{name}/...`` 动态分派到活跃插件的页面 / 路由 / 静态资源。"""
+        name = request.match_info["name"]
+        if (err := self._validate_plugin_name(name)) is not None:
+            raise web.HTTPNotFound(text=err)
+
+        plugin = self._active_plugin(name)
+        if plugin is None:
+            raise web.HTTPNotFound(text=f"插件 {name} 未启用")
+
+        pages = self._webui_pages_for(plugin)
+        if pages is None:
+            raise web.HTTPNotFound(text=f"插件 {name} 未提供页面")
+
+        # 无尾斜杠的页面地址统一补斜杠，保证页面内相对资源正确解析。
+        if "tail" not in request.match_info and request.method in ("GET", "HEAD"):
+            raise web.HTTPPermanentRedirect(f"/plugin/{name}/")
+
+        tail = request.match_info.get("tail", "")
+        path = f"/{tail}" if tail else "/"
+
+        # 先匹配动态路由（API 优先于根静态目录）
+        matched = pages.resolve(request.method, path)
+        if matched is not None:
+            handler, params = matched
+            for key, value in params.items():
+                request.match_info[key] = value
+            result = handler(request)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+
+        # 再尝试静态资源（仅 GET / HEAD）
+        if request.method in ("GET", "HEAD"):
+            file_path = pages.resolve_static(path)
+            if file_path is not None:
+                return web.FileResponse(file_path)
+
+        raise web.HTTPNotFound()
 
     # ==================== WebSocket 控制台 ====================
 
