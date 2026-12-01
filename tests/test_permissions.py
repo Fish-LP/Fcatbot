@@ -564,6 +564,8 @@ def test_lp_editor_commands(tmp_path: Path) -> None:
                 await asyncio.gather(*pending, return_exceptions=True)
 
         lp_logger = logging.getLogger("fcatbot.lp")
+        prev_level = lp_logger.level
+        lp_logger.setLevel(logging.INFO)  # 采集后台任务的 info 日志
         lp_logger.addHandler(collector)
         try:
             # 命令立即返回（不阻塞事件总线），结果由后台任务日志输出
@@ -583,5 +585,6 @@ def test_lp_editor_commands(tmp_path: Path) -> None:
             ), collector.messages
         finally:
             lp_logger.removeHandler(collector)
+            lp_logger.setLevel(prev_level)
 
     run(scenario())

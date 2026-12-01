@@ -20,6 +20,7 @@ import yaml
 from pluginforge import PluginManager
 
 from fcatbot import __api_version__, __version__
+from fcatbot.adapter.spec import UNKNOWN_PLATFORM, TransportSpec
 from fcatbot.adapter.transports import (
     ForwardWebSocketTransport,
     HttpTransport,
@@ -66,7 +67,19 @@ DEFAULT_APP_CONFIG: dict[str, Any] = {
         "console_user": "console",
     },
     "transport": {
-        "mode": "forward_ws",  # none | forward_ws | http
+        # 新结构: 连接件实例列表（每一项自带 name / platform / mode）。
+        # 为空且未配置旧字段时等价于旧 mode=none（不启用任何连接件）。
+        # 示例:
+        #   connections:
+        #     - name: napcat-main
+        #       platform: napcat
+        #       mode: forward_ws
+        #       enabled: true
+        #       forward_ws:
+        #         url: "ws://127.0.0.1:3001"
+        "connections": [],
+        # 以下为旧字段，保留用于向后兼容读取（有 connections 时被忽略）。
+        "mode": "none",  # none | forward_ws | http
         "forward_ws": {
             "url": "",
             "token": "",
@@ -142,7 +155,9 @@ class FcatbotApp:
         self._permissions = self._build_permissions()
         self._services = ServiceRegistry()
         self._commands = CommandRegistry()
-        self._transport: Transport | None = self._build_transport()
+        self._transports: dict[str, tuple[TransportSpec, Transport]] = (
+            self._build_transports()
+        )
         self._webui: WebUI | None = None
         self._webui_config = self._build_webui_config()
 
@@ -314,12 +329,132 @@ class FcatbotApp:
         log.info("权限后端: allow_all（开发模式；生产环境请使用 luckperms）")
         return AllowAllPermissionService()
 
-    def _build_transport(self) -> Transport | None:
-        """按 ``config/app.yaml`` 的 ``transport`` 段构建连接件（M4）。
+    def _build_transports(self) -> dict[str, tuple[TransportSpec, Transport]]:
+        """按 ``config/app.yaml`` 的 ``transport`` 段构建所有启用的连接件实例。
+
+        优先读取 ``transport.connections``（每项是一个连接件实例，自带
+        ``name`` / ``platform`` / ``mode`` / ``enabled``）；若该列表为空或缺失，
+        则回退到旧 ``transport.mode`` 单实例逻辑，实例名固定为 ``"default"``、
+        platform 为 ``"unknown"``，行为与改造前一致。
+
+        单个实例解析 / 构建失败只跳过该项，不影响其他实例。
+        """
+        cfg = self._app_config.get("transport") or {}
+        connections = cfg.get("connections")
+
+        if not connections:
+            legacy = self._build_legacy_transport()
+            return {"default": legacy} if legacy else {}
+
+        if cfg.get("mode") not in (None, "", "none"):
+            log.warning(
+                "检测到 transport.connections 与旧字段 transport.mode 同时存在，"
+                "已忽略旧字段（以 connections 为准）"
+            )
+
+        result: dict[str, tuple[TransportSpec, Transport]] = {}
+        for raw in connections:
+            spec = self._parse_transport_spec(raw)
+            if spec is None:
+                continue
+            if not spec.enabled:
+                log.info("连接件 '%s' 已禁用（enabled=false），跳过", spec.name)
+                continue
+            if spec.name in result:
+                # 显式报错并跳过，避免两个平台共用实例名导致事件元数据串味。
+                log.error("连接件实例名冲突 '%s'，已跳过该重复项", spec.name)
+                continue
+            transport = self._instantiate_transport(spec)
+            if transport is not None:
+                result[spec.name] = (spec, transport)
+        return result
+
+    def _parse_transport_spec(self, raw: Any) -> TransportSpec | None:
+        """校验并解析单个连接件实例配置；非法时返回 ``None``（记录错误）。"""
+        if not isinstance(raw, dict):
+            log.error("连接件配置项应为映射，实际为 %s，已跳过", type(raw).__name__)
+            return None
+
+        name = _opt_str(raw.get("name"))
+        if not name:
+            log.error("连接件配置缺少 name，已跳过")
+            return None
+
+        mode = str(raw.get("mode") or "none").strip().lower()
+        if mode in ("", "none", "off", "disabled"):
+            log.warning("连接件 '%s' 的 mode=%r 无效，已跳过", name, mode)
+            return None
+        if mode in ("ws", "forward_websocket"):
+            mode = "forward_ws"
+
+        platform = _opt_str(raw.get("platform")) or UNKNOWN_PLATFORM
+        enabled = bool(raw.get("enabled", True))
+        options = dict(raw.get(mode) or {})
+        return TransportSpec(
+            name=name,
+            platform=platform,
+            mode=mode,
+            enabled=enabled,
+            options=options,
+        )
+
+    def _instantiate_transport(self, spec: TransportSpec) -> Transport | None:
+        """按 ``spec.mode`` 把 :class:`TransportSpec` 实例化为连接件对象。"""
+        common = {"name": spec.name, "platform": spec.platform}
+
+        if spec.mode == "forward_ws":
+            opts = spec.options
+            url = _opt_str(opts.get("url"))
+            if not url:
+                log.error("连接件 '%s' (forward_ws) 缺少 url，已跳过", spec.name)
+                return None
+            transport = ForwardWebSocketTransport(
+                self._bus,
+                url,
+                token=_opt_str(opts.get("token")),
+                token_type=_opt_str(opts.get("token_type")),
+                headers=opts.get("headers") or None,
+                reconnect=bool(opts.get("reconnect", True)),
+                reconnect_delay=float(opts.get("reconnect_delay", 1.0)),
+                max_reconnect_delay=float(opts.get("max_reconnect_delay", 30.0)),
+                heartbeat=_opt_float(opts.get("heartbeat", 30.0)),
+                **common,
+            )
+            log.info("连接件 '%s' (%s): forward_ws → %s", spec.name, spec.platform, url)
+            return transport
+
+        if spec.mode == "http":
+            opts = spec.options
+            transport = HttpTransport(
+                self._bus,
+                host=str(opts.get("host") or "127.0.0.1"),
+                port=int(opts.get("port", 8080)),
+                path=str(opts.get("path") or "/"),
+                api_base_url=_opt_str(opts.get("api_base_url")),
+                token=_opt_str(opts.get("token")),
+                token_type=_opt_str(opts.get("token_type")),
+                headers=opts.get("headers") or None,
+                **common,
+            )
+            log.info(
+                "连接件 '%s' (%s): http 监听 %s",
+                spec.name,
+                spec.platform,
+                transport.url,
+            )
+            return transport
+
+        log.warning("连接件 '%s' 使用未知 mode '%s'，已跳过", spec.name, spec.mode)
+        return None
+
+    def _build_legacy_transport(
+        self,
+    ) -> tuple[TransportSpec, Transport] | None:
+        """旧配置回退: 按 ``transport.mode`` 构建单实例（名 ``default``）。
 
         输入参数（``transport.mode`` 选择形态，其余为对应形态的参数）:
 
-        - ``none``（默认）: 不启用；
+        - ``none``: 不启用；
         - ``forward_ws``: 正向 WebSocket 客户端，参数见 ``transport.forward_ws``
           （``url`` 必填；``token`` / ``headers`` / ``reconnect`` /
           ``reconnect_delay`` / ``max_reconnect_delay`` / ``heartbeat`` 可选）；
@@ -334,38 +469,24 @@ class FcatbotApp:
             return None
 
         if mode in ("forward_ws", "ws", "forward_websocket"):
-            opts = dict(cfg.get("forward_ws") or {})
-            url = _opt_str(opts.get("url"))
-            if not url:
-                log.error("连接件 forward_ws 缺少 url，已跳过")
-                return None
-            transport = ForwardWebSocketTransport(
-                self._bus,
-                url,
-                token=_opt_str(opts.get("token")),
-                token_type=_opt_str(opts.get("token_type")),
-                headers=opts.get("headers") or None,
-                reconnect=bool(opts.get("reconnect", True)),
-                reconnect_delay=float(opts.get("reconnect_delay", 1.0)),
-                max_reconnect_delay=float(opts.get("max_reconnect_delay", 30.0)),
-                heartbeat=_opt_float(opts.get("heartbeat", 30.0)),
+            spec = TransportSpec(
+                name="default",
+                platform=UNKNOWN_PLATFORM,
+                mode="forward_ws",
+                options=dict(cfg.get("forward_ws") or {}),
             )
-            log.info("连接件: forward_ws → %s", url)
-            return transport
+            transport = self._instantiate_transport(spec)
+            return (spec, transport) if transport is not None else None
 
         if mode == "http":
-            opts = dict(cfg.get("http") or {})
-            transport = HttpTransport(
-                self._bus,
-                host=str(opts.get("host") or "127.0.0.1"),
-                port=int(opts.get("port", 8080)),
-                path=str(opts.get("path") or "/"),
-                api_base_url=_opt_str(opts.get("api_base_url")),
-                token=_opt_str(opts.get("token")),
-                headers=opts.get("headers") or None,
+            spec = TransportSpec(
+                name="default",
+                platform=UNKNOWN_PLATFORM,
+                mode="http",
+                options=dict(cfg.get("http") or {}),
             )
-            log.info("连接件: http 监听 %s", transport.url)
-            return transport
+            transport = self._instantiate_transport(spec)
+            return (spec, transport) if transport is not None else None
 
         log.warning("未知连接件 mode '%s'，已跳过", mode)
         return None
@@ -374,7 +495,11 @@ class FcatbotApp:
         plugin._bus = self._bus
         plugin._permissions = self._permissions
         plugin._services = self._services
-        plugin._transport = self._transport
+        plugin._transport = self.transport
+        plugin._transports = self.transports
+        plugin._transport_platforms = {
+            name: spec.platform for name, spec in self.transport_specs.items()
+        }
         opts = dict(app_config.get("plugins") or {})
         plugin._data_dir = (
             Path(opts.get("data_dir", "data")) / "plugins" / safe_name(plugin.name)
@@ -399,8 +524,27 @@ class FcatbotApp:
 
     @property
     def transport(self) -> Transport | None:
-        """当前连接件实例（未启用时为 ``None``）。"""
-        return self._transport
+        """旧 API: 主连接件实例（未启用时为 ``None``）。
+
+        优先返回名为 ``"default"`` 的实例（旧单连接件配置即此名）；
+        若不存在则返回首个已启用的连接件，便于旧插件仍能拿到「主」连接件。
+        """
+        entry = self._transports.get("default")
+        if entry is not None:
+            return entry[1]
+        for _, transport in self._transports.values():
+            return transport
+        return None
+
+    @property
+    def transports(self) -> dict[str, Transport]:
+        """全部已启用的连接件实例（实例名 → 连接件）。"""
+        return {name: transport for name, (_, transport) in self._transports.items()}
+
+    @property
+    def transport_specs(self) -> dict[str, TransportSpec]:
+        """全部已启用的连接件描述（实例名 → :class:`TransportSpec`）。"""
+        return {name: spec for name, (spec, _) in self._transports.items()}
 
     # ==================== 运行时启用 / 停用 ====================
     #
@@ -597,11 +741,17 @@ class FcatbotApp:
         )
         console_task = asyncio.create_task(self._console.run(), name="console")
 
-        # 语义变更：ws_ready 从"transport 已就绪"改为"允许 _ws_loop 建立连接"。
-        # _ws_loop 会在自己协程里先 await 这个 event，再启动 transport，
-        # 从而保证 transport 的连接晚于 integration.start_all()。
+        # 语义变更：ws_ready 从"transport 已就绪"改为"允许连接件建立连接"。
+        # 每个连接件任务会在自己协程里先 await 这个 event，再启动连接，
+        # 从而保证连接晚于 integration.start_all()。
         self.ws_ready = asyncio.Event()
-        ws_task = asyncio.create_task(self._ws_loop(), name="ws")
+        transport_tasks = [
+            asyncio.create_task(
+                self._run_transport(name, transport),
+                name=f"transport:{name}",
+            )
+            for name, transport in self.transports.items()
+        ]
 
         # ---- 插件发现 ----
         plugin_classes = self._loader.discover()
@@ -655,8 +805,8 @@ class FcatbotApp:
             await self._stop_event.wait()
         finally:
             self._console.stop()
-            if self._transport:
-                await self._transport.stop()
+            # 连接件由各自的 _run_transport 任务在取消时停止；
+            # _cleanup() 还会再兜底停止一次（stop() 幂等且并发安全）。
             try:
                 await asyncio.wait_for(console_task, timeout=5)
             except TimeoutError:
@@ -671,13 +821,15 @@ class FcatbotApp:
             except Exception:
                 log.exception("Console task cleanup failed")
 
-            ws_task.cancel()
-            try:
-                await ws_task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                log.exception("Task cleanup failed")
+            for task in transport_tasks:
+                task.cancel()
+            if transport_tasks:
+                results = await asyncio.gather(*transport_tasks, return_exceptions=True)
+                for name, result in zip(self.transports, results):
+                    if isinstance(result, Exception) and not isinstance(
+                        result, asyncio.CancelledError
+                    ):
+                        log.exception("连接件任务退出异常: %s", name, exc_info=result)
             await self._cleanup()
 
     async def _start_webui(self) -> None:
@@ -806,12 +958,12 @@ class FcatbotApp:
         except Exception:
             log.exception("stop_all failed")
 
-        if self._transport is not None:
+        for name, (_, transport) in self._transports.items():
             try:
-                await self._transport.stop()
+                await transport.stop()
             except Exception:
-                log.exception("transport.stop failed")
-            self._transport = None
+                log.exception("连接件 '%s' 停止失败", name)
+        self._transports = {}
 
         try:
             self._pm.deactivate_all()
@@ -825,44 +977,61 @@ class FcatbotApp:
 
         log.info("Cleanup complete")
 
-    async def _ws_loop(self) -> None:
-        """连接后端（过渡实现）: 驱动 ``transport`` 配置选定的**真实连接件**。
+    async def _run_transport(self, name: str, transport: Transport) -> None:
+        """驱动**单个**连接件实例: 等到放行后启动，直到停止信号。
 
-        - 先 ``await self.ws_ready``：由 ``run()`` 在 ``integration.start_all()``
-        之后 set，保证适配器插件已经订阅了 ``raw.*``，不会丢首帧；
-        - 然后启动 transport，并在其内部自行重连；
-        - transport 卡在 ``start()`` / 死锁 / 异常都不再影响 ``run()``。
+        - 先 ``await self.ws_ready``（若存在）：由 ``run()`` 在
+        ``integration.start_all()`` 之后 set，保证适配器插件已订阅 ``raw.*``，
+        不会丢首帧；
+        - 启动失败 / 异常只影响本实例（异常被隔离记录），不拖垮其他实例；
+        - 无论正常退出还是异常，``finally`` 都会尝试 ``stop()``。
         """
-        try:
-            await self.ws_ready.wait()
-        except asyncio.CancelledError:
-            raise
-
-        transport = self._transport
-        if transport is None:
-            log.info("未配置连接件（transport.mode = none），连接后端未启动")
-            return
+        ws_ready = getattr(self, "ws_ready", None)
+        if ws_ready is not None:
+            await ws_ready.wait()
 
         try:
             await transport.start()
+            log.info("连接件 '%s' 已启动: %s", name, transport)
+            await self._stop_event.wait()
         except asyncio.CancelledError:
             raise
         except Exception:
-            log.exception("连接后端启动失败: %s", transport)
-            return
-
-        log.info("连接后端已启动: %s", transport)
-        try:
-            await self._stop_event.wait()
+            log.exception("连接件 '%s' 运行失败", name)
         finally:
             try:
                 await transport.stop()
             except asyncio.CancelledError:
                 raise
             except Exception:
-                log.exception("连接件停止失败: %s", transport)
+                log.exception("连接件 '%s' 停止失败", name)
             else:
-                log.info("连接后端已停止: %s", transport)
+                log.info("连接件 '%s' 已停止: %s", name, transport)
+
+    async def _ws_loop(self) -> None:
+        """兼容入口: 并发驱动**全部**连接件实例。
+
+        ``run()`` 已改为按实例分别创建任务（:meth:`_run_transport`），此方法保留
+        给旧调用方 / 测试使用: 无连接件时直接返回，否则并发运行直到停止。
+        """
+        transports = self.transports
+        if not transports:
+            log.info("未配置连接件（transport.connections 为空），连接后端未启动")
+            return
+
+        tasks = [
+            asyncio.create_task(
+                self._run_transport(name, transport),
+                name=f"transport:{name}",
+            )
+            for name, transport in transports.items()
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 # ==================== CLI ====================

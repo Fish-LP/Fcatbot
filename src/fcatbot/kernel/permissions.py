@@ -160,8 +160,10 @@ class LuckPermsAdapter(BasePermissionService):
     - 所有写操作（含缓存失效）经 :attr:`_write_lock` 串行化；
     - 读操作并发执行（底层 ``check`` 会创建临时 User，纯内存）。
 
-    **缓存**：``has_permission`` 按 ``(user_id, node, frozenset(context))`` 做 TTL
-    缓存；任何写操作清空缓存。
+    **缓存**：``has_permission`` 支持按 ``(user_id, node, frozenset(context))`` 做
+    TTL 缓存，但**默认关闭**（``CACHE_TTL = 0``）。原因：临时权限会随时间自然过期、
+    且底层 ``manager`` 可能被 Web Editor / 外部工具直接改写，结果缓存会返回陈旧值。
+    需要性能时可显式传入 ``cache_ttl=...`` 开启（此时写操作会清空缓存）。
 
     **与后端的对应关系**
     - 用户节点：``user_add_node`` / ``user_remove_node``（后者返回是否删除）
@@ -177,8 +179,8 @@ class LuckPermsAdapter(BasePermissionService):
     - 批量事务。
     """
 
-    #: 缓存条目存活秒数；<= 0 表示禁用
-    CACHE_TTL: float = 5.0
+    #: 缓存条目存活秒数；<= 0 表示禁用（默认禁用，见类 docstring）
+    CACHE_TTL: float = 0.0
     #: 缓存条目数上限
     CACHE_MAXSIZE: int = 4096
 
@@ -364,6 +366,14 @@ class LuckPermsAdapter(BasePermissionService):
         except Exception:
             log.exception("luckperms get_groups 失败: user=%s", uid)
             return []
+
+    async def get_prefix(self, user_id: str) -> str:
+        """用户最高优先级的 ``prefix`` 元数据；无则返回空串（便利方法）。"""
+        return await self.get_meta(user_id, "prefix") or ""
+
+    async def get_suffix(self, user_id: str) -> str:
+        """用户最高优先级的 ``suffix`` 元数据；无则返回空串（便利方法）。"""
+        return await self.get_meta(user_id, "suffix") or ""
 
     async def get_meta(self, user_id: str, key: str) -> str | None:
         """用户元数据，沿父组 BFS 展开。"""

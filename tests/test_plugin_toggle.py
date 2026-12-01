@@ -137,8 +137,16 @@ def test_enable_previously_unloaded_plugin(tmp_path: Path) -> None:
             assert _active_names(app) == ["alpha"]
             assert _command_names(app) == {
                 "alpha",
+                # 框架内置命令（随 AdminCommands 增长，此处为当前全集）
                 "help",
+                "scan",
+                "enable",
+                "disable",
                 "plugins",
+                "info",
+                "errors",
+                "status",
+                "transports",
                 "reload",
                 "services",
                 "config",

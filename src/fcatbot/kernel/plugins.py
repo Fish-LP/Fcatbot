@@ -267,6 +267,11 @@ class FcatbotPlugin(BasePlugin):
     _permissions: PermissionService
     _services: ServiceRegistry
     _transport: Transport | None
+    # 全部已启用的连接件实例（实例名 → 连接件）与平台映射（实例名 → platform）。
+    # ``_transport`` 仍是「主」连接件，供旧插件使用；需要按平台区分的适配器
+    # 插件请改读这两项。
+    _transports: dict[str, Transport]
+    _transport_platforms: dict[str, str]
     _data_dir: Path
     _config_file: Path
     _debug: bool
@@ -338,7 +343,8 @@ class FcatbotPlugin(BasePlugin):
         已具备的条件：
 
         - :attr:`_bus` / :attr:`_permissions` / :attr:`_services` /
-          :attr:`_transport` / :attr:`_data_dir` / :attr:`_debug` 均已注入；
+          :attr:`_transport` / :attr:`_transports` / :attr:`_transport_platforms` /
+          :attr:`_data_dir` / :attr:`_debug` 均已注入；
         - :attr:`app_config` / :attr:`config` 已由 :meth:`init` 赋值；
         - 本插件的 ``provides`` 服务已注册（其他插件可查询到）。
 

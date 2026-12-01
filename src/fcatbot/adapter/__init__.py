@@ -11,5 +11,6 @@ ADR-0014），**不**直接使用本层，也不 import 适配器插件包。
 """
 
 from fcatbot.adapter import transports
+from fcatbot.adapter.spec import UNKNOWN_PLATFORM, TransportSpec
 
-__all__ = ["transports"]
+__all__ = ["transports", "TransportSpec", "UNKNOWN_PLATFORM"]

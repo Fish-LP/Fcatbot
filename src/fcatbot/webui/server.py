@@ -359,7 +359,10 @@ class WebUI:
         self._runner = web.AppRunner(web_app)
         await self._runner.setup()
         self._site = web.TCPSite(self._runner, self._host, self._port)
-        await self._site.start()
+        try:
+            await self._site.start()
+        except PermissionError as e:
+            log.error(f"启动 WebUI 无权限 请检查端口占用情况: {e}")
 
         self._install_log_handler()
         log.info("WebUI 运行在 http://%s:%d", self._host, self._port)

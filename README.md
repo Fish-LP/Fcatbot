@@ -45,7 +45,7 @@ python main.py -c config/app.yaml    # 指定配置文件
 除"到哪去找配置文件"以外，**全部运行参数均来自 `config/app.yaml`**：
 
 - `webui`（`enabled` / `host` / `port` / `password` / `secret_key` / `session_ttl` / `cookie_secure`）
-- `transport`（`none` / `forward_ws` / `http`）
+- `transport`（`connections[]` 多连接件实例；旧版 `mode` / `forward_ws` / `http` 字段仍兼容）
 - `permissions`（`allow_all` / `null` / `luckperms`）
 - `plugins.dirs` / `plugins.enabled`
 
@@ -76,7 +76,8 @@ Fcatbot4/
     ├── builtin.py           # 内置命令（help / plugins / reload / services / config / health）
     ├── lp_commands.py       # lp 权限管理命令集
     ├── adapter/
-    │   └── transports.py    # Transport 协议 + 正向 WS / HTTP 连接件
+    │   ├── transports.py    # Transport 协议 + 正向 WS / HTTP 连接件
+    │   └── spec.py          # TransportSpec（连接件实例描述）
     ├── kernel/
     │   ├── events.py        # Event 族 / EventBus / EventChannel
     │   ├── commands.py      # CommandRegistry / CommandSpec / CommandContext
@@ -133,21 +134,34 @@ permissions:
   console_user: console    # 控制台身份（自动保留 *）
 
 transport:
-  mode: forward_ws      # none | forward_ws | http
-  forward_ws:
-    url: ""
-    token: ""
-    token_type: Bearer
-    reconnect: true
-    reconnect_delay: 1.0
-    max_reconnect_delay: 30.0
-    heartbeat: 30.0
-  http:
-    host: 127.0.0.1
-    port: 8080
-    path: /
-    api_base_url: ""
-    token: ""
+  # 新结构：每个连接件实例自带 name / platform / mode / enabled。
+  # 空列表等价于旧 mode=none（不启用任何连接件）。
+  connections:
+    - name: napcat-main        # 实例唯一名（日志 / 事件元数据 / 命令索引）
+      platform: napcat         # 平台标识，供插件区分来源
+      mode: forward_ws         # 每个实例独立选择连接方式
+      enabled: true
+      forward_ws:
+        url: "ws://127.0.0.1:3001"
+        token: ""
+        token_type: Bearer
+        reconnect: true
+        reconnect_delay: 1.0
+        max_reconnect_delay: 30.0
+        heartbeat: 30.0
+    # - name: llonebot-http
+    #   platform: llonebot
+    #   mode: http
+    #   http:
+    #     host: 0.0.0.0
+    #     port: 8081
+    #     path: /onebot
+    #     api_base_url: "http://127.0.0.1:3000"
+    #     token: ""
+  # 旧字段（有 connections 时被忽略，仅用于向后兼容读取）
+  mode: none              # none | forward_ws | http
+  forward_ws: {}
+  http: {}
 
 webui:
   enabled: true

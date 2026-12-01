@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, ClassVar
 
 from fcatbot.kernel.commands import CommandRegistry, console_command
 from fcatbot.kernel.decorators import EventSpec, iter_event_specs, on_event
@@ -231,10 +231,18 @@ def test_has_permission_passes_context() -> None:
     asyncio.run(scenario())
 
 
-def test_has_permission_for_derives_subject_and_context() -> None:
+def test_has_permission_for_uses_source_translator() -> None:
+    """当前协议: 按 ``event.source`` 解析 ``translator.<source>`` 服务。"""
+
     async def scenario() -> None:
         class Adapter(_Probe):
             name = "adapter"
+            # 适配器以 translator.<source> 服务名注册自身为权限翻译器
+            provides: ClassVar[dict[str, Any]] = {"translator.adapter": None}
+
+            def permission_subject(self, event: Event) -> str | None:
+                uid = event.metadata.get("user_id")
+                return str(uid) if uid is not None else None
 
             def permission_context(self, event: Event) -> dict[str, Any]:
                 return {
@@ -243,16 +251,17 @@ def test_has_permission_for_derives_subject_and_context() -> None:
                 }
 
         adapter = Adapter()
-        layer, bus, _, perms = _build([adapter])
+        _layer, bus, _, perms = _build([adapter])
+        adapter._services.register_from_plugin(adapter)
         perms.allowed.add(("7", "adapter.use"))
         event = Event(
             name="raw.test",
             data="hi",
-            source="test",
+            source="adapter",
             metadata={"user_id": 7, "group_id": 123},
         )
 
-        # 适配器覆盖 permission_context → 平台语义上下文
+        # 翻译器提供主体与平台语义上下文
         assert await adapter.has_permission_for(event, "use") is True
         assert perms.calls[-1] == (
             "7",
@@ -271,18 +280,20 @@ def test_has_permission_for_derives_subject_and_context() -> None:
 
         # 无主体 → 直接拒绝，不查服务
         before = len(perms.calls)
-        empty = Event(name="raw.test", data="x", source="test")
+        empty = Event(name="raw.test", data="x", source="adapter")
         assert await adapter.has_permission_for(empty, "use") is False
         assert len(perms.calls) == before
-        await bus.close()
 
-        # 默认实现: 按 permission_context_keys 白名单从 metadata 收集
-        default = _Probe()
-        layer2, bus2, _, perms2 = _build([default])
-        perms2.allowed.add(("7", "probe.use"))
-        assert await default.has_permission_for(event, "use") is True
-        assert perms2.calls[-1][2] == {"group_id": 123}
-        await bus2.close()
+        # 未注册翻译器的来源 → 直接拒绝
+        unknown = Event(
+            name="raw.test",
+            data="x",
+            source="unknown",
+            metadata={"user_id": 7},
+        )
+        assert await adapter.has_permission_for(unknown, "use") is False
+        assert len(perms.calls) == before
+        await bus.close()
 
     asyncio.run(scenario())
 

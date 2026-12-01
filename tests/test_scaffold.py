@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from fcatbot.kernel.commands import CommandNode
 from fcatbot.kernel.loader import PluginLoader
 from fcatbot.tools.new_plugin import PluginSpec, ScaffoldError, create_plugin, main
 
@@ -32,8 +33,8 @@ def test_scaffold_package_plugin(tmp_path: Path) -> None:
     assert plugin_cls.default_config["prefix"] == "!hello_world"
     assert plugin_cls.provides == {"hello_world.api": None}
 
-    # 已注册控制台命令（装饰器标记）
-    assert hasattr(plugin_cls.cmd_hello_world, "__console_command__")
+    # 控制台命令经 @console_command 声明为 CommandNode
+    assert isinstance(plugin_cls.cmd_hello_world, CommandNode)
 
 
 def test_scaffold_single_file_and_overwrite_guard(tmp_path: Path) -> None:

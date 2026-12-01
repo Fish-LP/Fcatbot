@@ -80,6 +80,7 @@ def _make_adapter():
     adapter._services = services
     adapter._permissions = AllowAllPermissionService()
     adapter._transport = FakeTransport()
+    adapter._debug = False
     services.register_from_plugin(adapter)
     return adapter, bus, services
 
@@ -89,7 +90,11 @@ def test_adapter_is_discoverable_and_declares_services() -> None:
     assert cls.name == "NapcatAdapter"
     assert cls.target_application == "fcatbot"
     # fcatbot4: provides 的值是「插件属性名」；None 会注册插件实例自身
-    assert cls.provides == {"napcat.api": "api", "napcat.tap": "tap"}
+    assert cls.provides == {
+        "napcat.api": "api",
+        "napcat.tap": "tap",
+        "translator.napcat": "_translator",
+    }
 
 
 def test_provides_registers_api_and_tap_services() -> None:

@@ -73,13 +73,13 @@ def test_report_prints_locally_and_is_idempotent(
     printed: list[str] = []
     monkeypatch.setattr("fcatbot.frontend.console.console_print", printed.append)
 
-    assert ui.report_access_password() is True
+    assert ui.report_access_password() == ui._password
     assert len(printed) == 1
     assert ui._password in printed[0]
     assert "http://127.0.0.1:8765" in printed[0]
 
-    # 幂等: 重复调用不再打印
-    assert ui.report_access_password() is False
+    # 幂等: 重复调用不再打印（返回空串）
+    assert ui.report_access_password() == ""
     assert len(printed) == 1
 
 
@@ -90,7 +90,7 @@ def test_report_skipped_for_configured_password(
     printed: list[str] = []
     monkeypatch.setattr("fcatbot.frontend.console.console_print", printed.append)
 
-    assert ui.report_access_password() is False
+    assert ui.report_access_password() == ""
     assert printed == []
 
 
@@ -105,7 +105,7 @@ def test_report_does_not_log(
     monkeypatch.setattr("fcatbot.frontend.console.console_print", printed.append)
 
     with caplog.at_level(0):
-        assert ui.report_access_password() is True
+        assert ui.report_access_password() == ui._password
 
     assert printed
     assert ui._password not in caplog.text

@@ -24,6 +24,7 @@ from typing import Any
 import yaml
 
 from fcatbot import app as host_app
+from fcatbot.adapter.spec import TransportSpec
 from fcatbot.adapter.transports import (
     ForwardWebSocketTransport,
     HttpTransport,
@@ -157,6 +158,7 @@ def test_webui_config_defaults(tmp_path: Path) -> None:
         "host": "127.0.0.1",
         "port": 8765,
         "password": None,
+        "auth_enabled": True,
         "secret_key": None,
         "session_ttl": 604800,
         "cookie_secure": False,
@@ -181,6 +183,7 @@ def test_webui_config_from_file(tmp_path: Path) -> None:
         "host": "0.0.0.0",
         "port": 9001,
         "password": "s3cr3t",  # 去空字符串
+        "auth_enabled": True,
         "secret_key": "sign-key",
         "session_ttl": 60,
         "cookie_secure": True,
@@ -234,7 +237,8 @@ def test_ws_task_drives_transport(tmp_path: Path) -> None:
     async def scenario() -> None:
         app = _make_app(tmp_path, transport={"mode": "none"})
         calls: list[str] = []
-        app._transport = _RecordingTransport(app._bus, calls)
+        spec = TransportSpec(name="default", platform="unknown", mode="forward_ws")
+        app._transports = {"default": (spec, _RecordingTransport(app._bus, calls))}
 
         task = asyncio.create_task(app._ws_loop(), name="ws")
         await _wait_for(lambda: "start" in calls)
@@ -253,5 +257,170 @@ def test_ws_task_without_transport_returns(tmp_path: Path) -> None:
         app = _make_app(tmp_path, transport={"mode": "none"})
         assert app.transport is None
         await asyncio.wait_for(app._ws_loop(), timeout=1.0)
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# transport.connections: 多连接件实例（每项自带 name / platform / mode）
+# ---------------------------------------------------------------------------
+
+
+def test_transport_connections_multi(tmp_path: Path) -> None:
+    app = _make_app(
+        tmp_path,
+        transport={
+            "connections": [
+                {
+                    "name": "napcat-main",
+                    "platform": "napcat",
+                    "mode": "forward_ws",
+                    "forward_ws": {"url": "ws://127.0.0.1:3001"},
+                },
+                {
+                    "name": "llonebot-http",
+                    "platform": "llonebot",
+                    "mode": "http",
+                    "http": {"host": "0.0.0.0", "port": 8081, "path": "/onebot"},
+                },
+            ]
+        },
+    )
+    assert set(app.transports) == {"napcat-main", "llonebot-http"}
+    assert isinstance(app.transports["napcat-main"], ForwardWebSocketTransport)
+    assert isinstance(app.transports["llonebot-http"], HttpTransport)
+    assert app.transport_specs["napcat-main"].platform == "napcat"
+    assert app.transport_specs["llonebot-http"].platform == "llonebot"
+    # 实例上携带 name / platform，事件元数据依赖它们
+    assert app.transports["napcat-main"].name == "napcat-main"
+    assert app.transports["napcat-main"].platform == "napcat"
+    # 无 default 时 transport 回退到首个实例
+    assert app.transport is app.transports["napcat-main"]
+
+
+def test_transport_connections_disabled_skipped(tmp_path: Path) -> None:
+    app = _make_app(
+        tmp_path,
+        transport={
+            "connections": [
+                {
+                    "name": "on",
+                    "platform": "napcat",
+                    "mode": "forward_ws",
+                    "forward_ws": {"url": "ws://127.0.0.1:1"},
+                },
+                {
+                    "name": "off",
+                    "platform": "napcat",
+                    "mode": "forward_ws",
+                    "enabled": False,
+                    "forward_ws": {"url": "ws://127.0.0.1:2"},
+                },
+            ]
+        },
+    )
+    assert set(app.transports) == {"on"}
+
+
+def test_transport_connections_name_conflict_keeps_first(tmp_path: Path) -> None:
+    app = _make_app(
+        tmp_path,
+        transport={
+            "connections": [
+                {
+                    "name": "dup",
+                    "platform": "a",
+                    "mode": "forward_ws",
+                    "forward_ws": {"url": "ws://127.0.0.1:1"},
+                },
+                {
+                    "name": "dup",
+                    "platform": "b",
+                    "mode": "forward_ws",
+                    "forward_ws": {"url": "ws://127.0.0.1:2"},
+                },
+            ]
+        },
+    )
+    assert set(app.transports) == {"dup"}
+    assert app.transport_specs["dup"].platform == "a"
+
+
+def test_transport_connections_invalid_items_skipped(tmp_path: Path) -> None:
+    app = _make_app(
+        tmp_path,
+        transport={
+            "connections": [
+                {"platform": "no-name", "mode": "forward_ws"},
+                {"name": "no-url", "platform": "x", "mode": "forward_ws"},
+                {"name": "bad-mode", "platform": "x", "mode": "reverse_ws"},
+                {
+                    "name": "ok",
+                    "platform": "x",
+                    "mode": "forward_ws",
+                    "forward_ws": {"url": "ws://127.0.0.1:1"},
+                },
+            ]
+        },
+    )
+    assert set(app.transports) == {"ok"}
+
+
+def test_transport_legacy_config_becomes_default_instance(tmp_path: Path) -> None:
+    app = _make_app(
+        tmp_path,
+        transport={"mode": "forward_ws", "forward_ws": {"url": "ws://x:1"}},
+    )
+    assert isinstance(app.transport, ForwardWebSocketTransport)
+    assert app.transport.name == "default"
+    assert app.transport_specs["default"].platform == "unknown"
+
+
+class _FailingTransport(Transport):
+    """``start()`` 抛异常的假连接件，用于验证实例级故障隔离。"""
+
+    transport = "ws"
+
+    def __init__(self, bus: Any, calls: list[str], label: str) -> None:
+        super().__init__(bus)
+        self._calls = calls
+        self._label = label
+
+    async def start(self) -> None:
+        self._calls.append(f"{self._label}:start")
+        raise RuntimeError("boom")
+
+    async def stop(self) -> None:
+        self._calls.append(f"{self._label}:stop")
+
+    async def send(self, payload: Any) -> Any:  # pragma: no cover - 未使用
+        return None
+
+
+def test_transport_failure_isolated_between_instances(tmp_path: Path) -> None:
+    """一个连接件启动失败不应影响其他连接件。"""
+
+    async def scenario() -> None:
+        app = _make_app(tmp_path, transport={"mode": "none"})
+        calls: list[str] = []
+        app._transports = {
+            "bad": (
+                TransportSpec(name="bad", platform="x", mode="forward_ws"),
+                _FailingTransport(app._bus, calls, "bad"),
+            ),
+            "good": (
+                TransportSpec(name="good", platform="y", mode="forward_ws"),
+                _RecordingTransport(app._bus, calls),
+            ),
+        }
+
+        task = asyncio.create_task(app._ws_loop(), name="ws")
+        await _wait_for(lambda: "start" in calls and "bad:stop" in calls)
+        app._request_shutdown()
+        await asyncio.wait_for(task, timeout=2.0)
+
+        assert "start" in calls  # 健康实例正常启动
+        assert "stop" in calls  # 健康实例随停止信号停止
+        assert "bad:stop" in calls  # 失败实例仍执行了 stop
 
     asyncio.run(scenario())

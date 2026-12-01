@@ -131,9 +131,16 @@ class Transport(ABC):
 
     transport: ClassVar[str] = ""
 
-    def __init__(self, bus: EventBus, *, name: str | None = None) -> None:
+    def __init__(
+        self,
+        bus: EventBus,
+        *,
+        name: str | None = None,
+        platform: str | None = None,
+    ) -> None:
         self._bus = bus
         self._name = name or self.transport or type(self).__name__
+        self._platform = platform
         self._running = False
         self._raw_listeners: list[RawListener] = []
         self._started = asyncio.Event()
@@ -144,6 +151,11 @@ class Transport(ABC):
     def name(self) -> str:
         """连接件实例名（用于日志 / 诊断）。"""
         return self._name
+
+    @property
+    def platform(self) -> str | None:
+        """连接件所属平台标识（如 ``napcat`` / ``llonebot``）；未指定时为 ``None``。"""
+        return self._platform
 
     @property
     def bus(self) -> EventBus:
@@ -262,8 +274,13 @@ class Transport(ABC):
         """
         event = RawEvent(transport=self.transport, kind=kind, data=data)
         event.source = self._name
+        meta: dict[str, Any] = {"transport_name": self._name}
+        if self._platform is not None:
+            meta["platform"] = self._platform
         if metadata:
-            event.metadata = dict(metadata)
+            # 显式传入的元数据优先于默认注入项
+            meta.update(metadata)
+        event.metadata = meta
         return event
 
     async def publish_raw(
@@ -330,8 +347,9 @@ class ForwardWebSocketTransport(Transport):
         kind_extractor: KindExtractor | None = None,
         session: aiohttp.ClientSession | None = None,
         name: str | None = None,
+        platform: str | None = None,
     ) -> None:
-        super().__init__(bus, name=name)
+        super().__init__(bus, name=name, platform=platform)
         self._url = url
         self._headers = dict(headers or {})
         if token:
@@ -370,29 +388,28 @@ class ForwardWebSocketTransport(Transport):
         self._running = False
         self._stop_event.set()
 
-        if self._ws is not None and not self._ws.closed:
+        # 并发安全：先认领资源再 await，重复 stop() 不会重复取消/关闭。
+        ws, self._ws = self._ws, None
+        task, self._task = self._task, None
+        session, self._session = self._session, None
+        owns_session = self._owns_session
+
+        if ws is not None and not ws.closed:
             try:
-                await self._ws.close()
+                await ws.close()
             except Exception:
                 log.debug("WS 关闭异常", exc_info=True)
-        if self._task is not None:
-            self._task.cancel()
+        if task is not None:
+            task.cancel()
             try:
-                await self._task
+                await task
             except asyncio.CancelledError:
                 pass
             except Exception:
                 log.exception("WS 后台任务退出异常")
-            self._task = None
-        self._ws = None
 
-        if (
-            self._owns_session
-            and self._session is not None
-            and not self._session.closed
-        ):
-            await self._session.close()
-        self._session = None
+        if owns_session and session is not None and not session.closed:
+            await session.close()
 
     # ---------- 收发 ----------
 
@@ -558,8 +575,9 @@ class HttpTransport(Transport):
         headers: Mapping[str, str] | None = None,
         kind_extractor: KindExtractor | None = None,
         name: str | None = None,
+        platform: str | None = None,
     ) -> None:
-        super().__init__(bus, name=name)
+        super().__init__(bus, name=name, platform=platform)
         self._bind_host, self._port, self._scheme = _split_host_port(host, port)
         self._path = path if path.startswith("/") else f"/{path}"
         self._api_base_url = api_base_url.rstrip("/") if api_base_url else None
@@ -601,7 +619,7 @@ class HttpTransport(Transport):
         addresses = getattr(self._runner, "addresses", None) or []
         if addresses:
             self._bound_port = addresses[0][1]
-        if self._api_base_url:
+        if self._api_base_url and self._session is None:
             self._session = aiohttp.ClientSession(
                 headers=self._headers or None,
             )
@@ -610,16 +628,20 @@ class HttpTransport(Transport):
         log.info("%s 监听 %s", self._name, self.url)
 
     async def stop(self) -> None:
-        if not self._running and self._runner is None:
+        # 并发安全：先「认领」资源再 await，避免 run() 的收尾与
+        # _run_transport 的 finally 同时调用 stop() 时重复 cleanup()
+        # （AppRunner.cleanup() 二次调用会因 _server 已置空而抛
+        #  AttributeError: 'NoneType' object has no attribute 'pre_shutdown'）。
+        if not self._running and self._runner is None and self._session is None:
             return
         self._running = False
-        if self._runner is not None:
-            await self._runner.cleanup()
-            self._runner = None
-            self._site = None
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
-        self._session = None
+        runner, self._runner = self._runner, None
+        self._site = None
+        session, self._session = self._session, None
+        if runner is not None:
+            await runner.cleanup()
+        if session is not None and not session.closed:
+            await session.close()
 
     # ---------- 入站 ----------
 
@@ -686,10 +708,14 @@ class HttpTransport(Transport):
         连接层错误抛 :class:`aiohttp.ClientError`——由调用方决定是否重试 /
         包装为适配器层异常。
         """
-        if self._session is None or self._session.closed or not self._api_base_url:
+        if not self._api_base_url:
             raise TransportNotConnected(
                 f"{self._name} 未配置 api_base_url，无法出站（纯回调模式）"
             )
+        # 出站不依赖入站服务器（start()）：适配器可能在 on_load 阶段就要出站
+        # （如拉取 access token）。这里惰性创建 / 复用 ClientSession。
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(headers=self._headers or None)
 
         url = self._resolve_url(req.path)
         headers = dict(self._headers)

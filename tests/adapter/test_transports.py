@@ -84,7 +84,23 @@ def test_build_raw_event_key() -> None:
         assert event.transport == "ws"
         assert event.kind == "message"
         assert event.data == {"a": 1}
-        assert dict(event.metadata) == {"k": "v"}
+        assert dict(event.metadata) == {"transport_name": "ws", "k": "v"}
+
+    run(scenario())
+
+
+def test_build_raw_injects_transport_metadata() -> None:
+    """连接件实例名 / 平台应写入事件元数据，供插件按来源路由。"""
+
+    async def scenario() -> None:
+        bus = EventBus()
+        transport = ForwardWebSocketTransport(
+            bus, "ws://127.0.0.1:1/", name="napcat-main", platform="napcat"
+        )
+        event = transport.build_raw("message", {"a": 1})
+        assert event.source == "napcat-main"
+        assert event.metadata["transport_name"] == "napcat-main"
+        assert event.metadata["platform"] == "napcat"
 
     run(scenario())
 
@@ -289,6 +305,60 @@ def test_http_outbound_send() -> None:
                 },
             )
         ]
+
+    run(scenario())
+
+
+def test_http_stop_is_concurrency_safe() -> None:
+    """并发/重复 stop() 不应重复 cleanup（回归：AppRunner._server 置空后再 cleanup）。"""
+
+    async def scenario() -> None:
+        transport = HttpTransport(EventBus(), host="127.0.0.1", port=0)
+        await transport.start()
+        # 模拟 run() 收尾与 _run_transport.finally 同时停止
+        await asyncio.gather(
+            transport.stop(),
+            transport.stop(),
+            return_exceptions=False,
+        )
+        # 再次调用仍是幂等 no-op
+        await transport.stop()
+
+    run(scenario())
+
+
+def test_http_outbound_before_start_uses_lazy_session() -> None:
+    """出站不依赖 ``start()``: 适配器可在 on_load 阶段直接 ``request``。
+
+    回归: 之前 ``request()`` 要求 ``start()`` 已创建 ClientSession，否则误报
+    「未配置 api_base_url」（实际已配置）。
+    """
+
+    async def scenario() -> None:
+        async def api_handler(request: web.Request) -> web.Response:
+            return web.json_response({"ok": True})
+
+        app = web.Application()
+        app.router.add_post("/{tail:.*}", api_handler)
+        runner, port = await _start_site(app)
+
+        transport = HttpTransport(
+            EventBus(),
+            host="127.0.0.1",
+            port=0,
+            api_base_url=f"http://127.0.0.1:{port}",
+        )
+        # 未调用 start()，直接出站
+        assert transport._session is None
+        try:
+            result = await transport.send({"action": "ping"})
+            assert result == {"ok": True}
+            assert transport._session is not None
+        finally:
+            await transport.stop()
+            await runner.cleanup()
+        # stop() 关闭了惰性创建的 session
+        assert transport._session is None
 
     run(scenario())
 

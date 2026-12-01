@@ -789,6 +789,7 @@ class AdminCommands:
         lines.append(Out.kv("已发现", str(len(discovered))))
         lines.append(Out.kv("注册服务", str(len(services))))
         lines.append(Out.kv("顶层命令", str(len(commands))))
+        lines.append(Out.kv("连接件", str(len(self._app.transport_specs))))
         lines.append(
             Out.kv(
                 "加载错误",
@@ -799,6 +800,24 @@ class AdminCommands:
                 ),
             )
         )
+        return "\n".join(lines)
+
+    @console_command("transports", help="列出所有连接件实例")
+    def _cmd_transports(self, args: list[str]) -> str:
+        specs = self._app.transport_specs
+        transports = self._app.transports
+        if not specs:
+            return Out.info("无已启用连接件（transport.connections 为空）")
+        lines = Out.block("连接件", f"共 {len(specs)} 个")
+        for name, spec in specs.items():
+            transport = transports.get(name)
+            running = bool(getattr(transport, "running", False))
+            state = Out.ok("running") if running else Out.dim("idle")
+            lines.append(
+                f"  {Out.accent(name)} "
+                f"{Out.dim('[' + spec.platform + ']')} "
+                f"{Out.dim(spec.mode)} {state}"
+            )
         return "\n".join(lines)
 
     # ==================== 框架命令 ====================
