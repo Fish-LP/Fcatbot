@@ -15,7 +15,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
+
+import pytest
 
 from fcatbot.kernel.events import (
     BotEvent,
@@ -215,6 +218,46 @@ def test_cancel_interrupts_following_subscribers() -> None:
         return order, event.cancelled
 
     assert run(scenario()) == (["first"], True)
+
+
+def test_debug_mode_ignores_cancel_interrupt() -> None:
+    async def scenario() -> list[str]:
+        bus = EventBus(debug=True)
+        bus.start()
+        order: list[str] = []
+
+        def first(event: Event) -> None:
+            order.append("first")
+            event.cancel()
+
+        bus.subscribe("x", first, priority=100)
+        bus.subscribe("x", lambda e: order.append("second"), priority=10)
+        await bus.publish(Event(name="x"))
+        await bus.close()
+        return order
+
+    assert run(scenario()) == ["first", "second"]
+
+
+def test_debug_mode_ignores_slow_handler_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario(debug: bool) -> None:
+        bus = EventBus(slow_handler_warn=0.0, debug=debug)
+        bus.start()
+        bus.subscribe("x", lambda e: None)
+        await bus.publish(Event(name="x"))
+        await bus.close()
+
+    def slow_warnings() -> list[logging.LogRecord]:
+        return [r for r in caplog.records if "耗时过长" in r.getMessage()]
+
+    caplog.set_level(logging.WARNING, logger="fcatbot.bus")
+    run(scenario(True))
+    assert slow_warnings() == []
+    caplog.clear()
+    run(scenario(False))
+    assert len(slow_warnings()) == 1
 
 
 def test_once_subscription() -> None:

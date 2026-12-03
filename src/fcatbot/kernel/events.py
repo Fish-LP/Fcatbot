@@ -385,9 +385,18 @@ class EventBus:
     - 通过 :meth:`subscribe` / :attr:`channel` 注册订阅；
     - :meth:`publish` 入队并等待分发完成；:meth:`publish_nowait` 仅入队；
     - :meth:`start` 启动分发 worker（幂等）；:meth:`close` 排空队列后停止。
+
+    ``debug=True``（命令行 ``--debug``）时忽略「处理器耗时过长」警告，
+    也不因 ``event.cancel()`` 中断后续订阅者——调试时所有订阅者都会执行。
     """
 
-    def __init__(self, *, max_queue: int = 1000, slow_handler_warn: float | None = 0.5):
+    def __init__(
+        self,
+        *,
+        max_queue: int = 1000,
+        slow_handler_warn: float | None = 0.5,
+        debug: bool = False,
+    ):
         self._queue: asyncio.Queue[
             tuple[Event, list[Subscription], asyncio.Future | None]
         ] = asyncio.Queue(maxsize=max_queue)
@@ -396,6 +405,12 @@ class EventBus:
         self._worker: asyncio.Task[None] | None = None
         self._closed = False
         self._slow_handler_warn = slow_handler_warn
+        self._debug = bool(debug)
+
+    @property
+    def debug(self) -> bool:
+        """是否处于调试模式（忽略耗时警告与 cancel 中断）。"""
+        return self._debug
 
     # ---------- 入口 ----------
 
@@ -553,12 +568,13 @@ class EventBus:
 
     async def _dispatch(self, event: Event, subs: list[Subscription]) -> None:
         token = _in_dispatch.set(True)
-        threshold = self._slow_handler_warn
+        # debug 模式: 忽略耗时警告与 cancel 中断，便于观察全部订阅者。
+        threshold = None if self._debug else self._slow_handler_warn
         try:
             for sub in subs:
                 if not sub._active:
                     continue
-                if event._cancelled:
+                if event._cancelled and not self._debug:
                     break
                 started = time.perf_counter()
                 await self._invoke(sub, event)
