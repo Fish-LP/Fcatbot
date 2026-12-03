@@ -205,6 +205,86 @@ def test_forward_ws_stop_publishes_disconnected() -> None:
     run(scenario())
 
 
+def test_forward_ws_lifecycle_hooks_receive_connection() -> None:
+    async def scenario() -> None:
+        async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            async for _ in ws:
+                pass
+            return ws
+
+        app = web.Application()
+        app.router.add_get("/ws", ws_handler)
+        runner, port = await _start_site(app)
+        transport = ForwardWebSocketTransport(
+            bus=EventBus(), url=f"http://127.0.0.1:{port}/ws"
+        )
+        lifecycle: list[tuple[str, Any]] = []
+        transport.on("connected", lambda ws: lifecycle.append(("connected", ws)))
+        transport.on(
+            "ws_before_close", lambda ws: lifecycle.append(("before_close", ws))
+        )
+        transport.on("disconnected", lambda ws: lifecycle.append(("disconnected", ws)))
+        transport.on("closed", lambda: lifecycle.append(("closed", None)))
+
+        await transport.start()
+        try:
+            await _wait_for(lambda: any(phase == "connected" for phase, _ in lifecycle))
+        finally:
+            await transport.stop()
+            await runner.cleanup()
+
+        assert [phase for phase, _ in lifecycle] == [
+            "connected",
+            "before_close",
+            "disconnected",
+            "closed",
+        ]
+        ws = lifecycle[0][1]
+        assert ws is not None
+        assert lifecycle[1][1] is ws
+        assert lifecycle[2][1] is ws
+
+    run(scenario())
+
+
+def test_forward_ws_close_listener_receives_code_and_reason() -> None:
+    async def scenario() -> None:
+        async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            await ws.close(code=4006, message=b"invalid session")
+            return ws
+
+        app = web.Application()
+        app.router.add_get("/ws", ws_handler)
+        runner, port = await _start_site(app)
+        transport = ForwardWebSocketTransport(
+            EventBus(), f"http://127.0.0.1:{port}/ws", reconnect=False
+        )
+        closes: list[tuple[int | None, str]] = []
+        transport.add_close_listener(lambda code, reason: closes.append((code, reason)))
+        removed_calls: list[tuple[int | None, str]] = []
+        remove = transport.add_close_listener(
+            lambda code, reason: removed_calls.append((code, reason))
+        )
+        assert remove()
+        assert not remove()
+
+        await transport.start()
+        try:
+            await _wait_for(lambda: bool(closes))
+        finally:
+            await transport.stop()
+            await runner.cleanup()
+
+        assert closes == [(4006, "invalid session")]
+        assert removed_calls == []
+
+    run(scenario())
+
+
 # ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
@@ -233,6 +313,27 @@ def test_http_inbound_publishes_raw() -> None:
             await transport.stop()
 
         assert ("http", "message", {"post_type": "message", "group_id": 42}) in seen
+
+    run(scenario())
+
+
+def test_http_lifecycle_hooks() -> None:
+    async def scenario() -> None:
+        transport = HttpTransport(EventBus(), host="127.0.0.1", port=0)
+        lifecycle: list[tuple[str, Any]] = []
+        transport.on("server_started", lambda url: lifecycle.append(("started", url)))
+        transport.on("server_stopped", lambda url: lifecycle.append(("stopped", url)))
+        transport.on("closed", lambda: lifecycle.append(("closed", None)))
+
+        await transport.start()
+        url = transport.url
+        await transport.stop()
+
+        assert lifecycle == [
+            ("started", url),
+            ("stopped", url),
+            ("closed", None),
+        ]
 
     run(scenario())
 

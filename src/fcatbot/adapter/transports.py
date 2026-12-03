@@ -40,6 +40,23 @@ from aiohttp import web
 
 from fcatbot.kernel.events import EventBus, RawEvent
 
+LifecycleListener = Callable[..., Any]
+"""生命周期回调: 同步或异步（异步将被调度执行）。参数由具体 phase 决定。"""
+
+
+def _dispatch_callbacks(
+    listeners: tuple[LifecycleListener, ...],
+    *args: Any,
+) -> None:
+    """同步调用一批回调，隔离异常；返回可等待对象时 ensure_future。"""
+    for listener in listeners:
+        try:
+            result = listener(*args)
+            if inspect.isawaitable(result):
+                asyncio.ensure_future(result)
+        except Exception:
+            log.exception("生命周期回调执行失败: %r", listener)
+
 
 def _split_host_port(host: str | None, default_port: int) -> tuple[str, int, str]:
     """把用户输入的 host 统一解析为 (host, port)。
@@ -143,6 +160,7 @@ class Transport(ABC):
         self._platform = platform
         self._running = False
         self._raw_listeners: list[RawListener] = []
+        self._lifecycle: dict[str, list[LifecycleListener]] = {}
         self._started = asyncio.Event()
 
     # ---------- 只读属性 ----------
@@ -179,6 +197,55 @@ class Transport(ABC):
     @abstractmethod
     async def send(self, payload: Any) -> Any:
         """向外部平台发送一帧；返回平台应答（无应答时为 ``None``）。"""
+
+    # ---------- 生命周期回调 ----------
+
+    def on(self, phase: str, listener: LifecycleListener) -> Callable[[], bool]:
+        """注册生命周期回调，返回注销函数。
+
+        phase 取值（子类可扩充）::
+
+            "connecting"      即将发起连接（WS，参数为 URL）
+            "connected"       连接建立成功（WS，参数为 WebSocket）
+            "disconnected"    连接断开（WS，参数为已断开的 WebSocket）
+            "ws_closed"       收到关闭帧（参数为关闭码、关闭原因）
+            "ws_before_close" WS 即将关闭（参数为 WebSocket）
+            "closed"          Transport 停止完成（无参数）
+            "error"           连接/服务器层面异常（参数为异常对象）
+            "server_started" / "server_stopped" HTTP 服务器（参数为监听 URL）
+
+        与 :meth:`add_raw_listener` 相同语义：同步调用、异常隔离、
+        返回可等待对象则 fire-and-forget。回调**不经过总线**，
+        适合资源清理、状态同步、超时控制等场景。
+        """
+        bucket = self._lifecycle.setdefault(phase, [])
+        bucket.append(listener)
+
+        def _remove() -> bool:
+            try:
+                bucket.remove(listener)
+                return True
+            except ValueError:
+                return False
+
+        return _remove
+
+    def off(self, phase: str, listener: LifecycleListener) -> bool:
+        """注销生命周期回调（幂等）。"""
+        bucket = self._lifecycle.get(phase)
+        if not bucket:
+            return False
+        try:
+            bucket.remove(listener)
+            return True
+        except ValueError:
+            return False
+
+    def _emit(self, phase: str, *args: Any) -> None:
+        """触发某 phase 的所有回调（异常隔离，异步结果被调度）。"""
+        bucket = self._lifecycle.get(phase)
+        if bucket:
+            _dispatch_callbacks(tuple(bucket), *args)
 
     # ---------- 等待启动协议 ----------
 
@@ -394,11 +461,13 @@ class ForwardWebSocketTransport(Transport):
         session, self._session = self._session, None
         owns_session = self._owns_session
 
-        if ws is not None and not ws.closed:
-            try:
-                await ws.close()
-            except Exception:
-                log.debug("WS 关闭异常", exc_info=True)
+        if ws is not None:
+            self._emit("ws_before_close", ws)
+            if not ws.closed:
+                try:
+                    await ws.close()
+                except Exception:
+                    log.debug("WS 关闭异常", exc_info=True)
         if task is not None:
             task.cancel()
             try:
@@ -410,6 +479,7 @@ class ForwardWebSocketTransport(Transport):
 
         if owns_session and session is not None and not session.closed:
             await session.close()
+        self._emit("closed")
 
     # ---------- 收发 ----------
 
@@ -422,6 +492,12 @@ class ForwardWebSocketTransport(Transport):
     def connected(self) -> bool:
         """当前是否持有可用连接。"""
         return self._ws is not None and not self._ws.closed
+
+    def add_close_listener(
+        self, listener: Callable[[int | None, str], Any]
+    ) -> Callable[[], bool]:
+        """注册 WebSocket 关闭帧监听器，回调参数为 ``(code, reason)``。"""
+        return self.on("ws_closed", listener)
 
     async def send(self, payload: Any) -> None:
         ws = self._ws
@@ -440,9 +516,14 @@ class ForwardWebSocketTransport(Transport):
         delay = self._reconnect_delay
         while not self._stop_event.is_set():
             connected = False
+            active_ws: aiohttp.ClientWebSocketResponse | None = None
+            close_code: int | None = None
+            close_reason = ""
             session = self._session
             if session is None or session.closed:
                 break
+
+            self._emit("connecting", self._url)
             try:
                 async with session.ws_connect(
                     self._url,
@@ -450,21 +531,33 @@ class ForwardWebSocketTransport(Transport):
                     heartbeat=self._heartbeat,
                 ) as ws:
                     self._ws = ws
+                    active_ws = ws
                     connected = True
                     delay = self._reconnect_delay
-                    self._started.set()  # ← 启动握手完成
+                    self._started.set()
+                    self._emit("connected", ws)
                     await self.publish_raw(
                         "connected", None, metadata={"url": self._url}
                     )
-                    await self._read_loop(ws)
+                    close_code, close_reason, err = await self._read_loop(ws)
+                    if err is not None:
+                        self._emit("error", err)
             except asyncio.CancelledError:
+                # 外部取消（非 stop()）时也允许回调在连接关闭前清理资源。
+                if not self._stop_event.is_set() and active_ws is not None:
+                    self._emit("ws_before_close", active_ws)
                 raise
             except Exception as exc:
                 log.warning("%s 连接异常: %s", self._name, exc)
+                self._emit("error", exc)
             finally:
                 self._ws = None
                 if connected:
+                    if active_ws is not None and close_code is None:
+                        close_code = active_ws.close_code
+                    self._emit("ws_closed", close_code, close_reason)
                     self._publish_disconnected()
+                    self._emit("disconnected", active_ws)
 
             if self._stop_event.is_set() or not self._reconnect:
                 break
@@ -474,20 +567,30 @@ class ForwardWebSocketTransport(Transport):
                 delay * 2 if delay else self._reconnect_delay, self._max_reconnect_delay
             )
 
-    async def _read_loop(self, ws: aiohttp.ClientWebSocketResponse) -> None:
-        async for msg in ws:
-            if msg.type == aiohttp.WSMsgType.TEXT:
+    async def _read_loop(
+        self, ws: aiohttp.ClientWebSocketResponse
+    ) -> tuple[int | None, str, BaseException | None]:
+        """返回 (close_code, close_reason, error)。"""
+        while True:
+            try:
+                msg = await ws.receive()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                return ws.close_code, "", exc
+
+            t = msg.type
+            if t == aiohttp.WSMsgType.TEXT:
                 await self._handle_payload(msg.data)
-            elif msg.type == aiohttp.WSMsgType.BINARY:
+            elif t == aiohttp.WSMsgType.BINARY:
                 await self._handle_payload(msg.data)
-            elif msg.type in (
-                aiohttp.WSMsgType.CLOSE,
-                aiohttp.WSMsgType.CLOSING,
-                aiohttp.WSMsgType.CLOSED,
-                aiohttp.WSMsgType.ERROR,
-            ):
-                break
-            # PING / PONG 由 aiohttp 自动处理（heartbeat），无需干预
+            elif t == aiohttp.WSMsgType.CLOSE:
+                return msg.data, (msg.extra or ""), None
+            elif t in (aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED):
+                return ws.close_code, "", None
+            elif t == aiohttp.WSMsgType.ERROR:
+                return ws.close_code, "", ws.exception()
+            # PING/PONG 由 aiohttp 自动处理
 
     async def _handle_payload(self, raw: Any) -> None:
         payload = _maybe_json(raw)
@@ -613,19 +716,24 @@ class HttpTransport(Transport):
         app = web.Application()
         app.router.add_post(self._path, self._handle_request)
         self._runner = web.AppRunner(app)
-        await self._runner.setup()
-        self._site = web.TCPSite(self._runner, self._bind_host, self._port)
-        await self._site.start()
-        addresses = getattr(self._runner, "addresses", None) or []
-        if addresses:
-            self._bound_port = addresses[0][1]
-        if self._api_base_url and self._session is None:
-            self._session = aiohttp.ClientSession(
-                headers=self._headers or None,
-            )
+        try:
+            await self._runner.setup()
+            self._site = web.TCPSite(self._runner, self._bind_host, self._port)
+            await self._site.start()
+            addresses = getattr(self._runner, "addresses", None) or []
+            if addresses:
+                self._bound_port = addresses[0][1]
+            if self._api_base_url and self._session is None:
+                self._session = aiohttp.ClientSession(
+                    headers=self._headers or None,
+                )
+        except Exception as exc:
+            self._emit("error", exc)
+            raise
         self._running = True
         self._started.set()  # ← 服务器已监听
         log.info("%s 监听 %s", self._name, self.url)
+        self._emit("server_started", self.url)
 
     async def stop(self) -> None:
         # 并发安全：先「认领」资源再 await，避免 run() 的收尾与
@@ -634,6 +742,7 @@ class HttpTransport(Transport):
         #  AttributeError: 'NoneType' object has no attribute 'pre_shutdown'）。
         if not self._running and self._runner is None and self._session is None:
             return
+        was_running = self._running
         self._running = False
         runner, self._runner = self._runner, None
         self._site = None
@@ -642,6 +751,9 @@ class HttpTransport(Transport):
             await runner.cleanup()
         if session is not None and not session.closed:
             await session.close()
+        if was_running:
+            self._emit("server_stopped", self.url)
+        self._emit("closed")
 
     # ---------- 入站 ----------
 
