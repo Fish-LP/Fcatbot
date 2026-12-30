@@ -50,7 +50,7 @@ log = logging.getLogger("fcatbot")
 # fcatbot/app.py —— 常量区（放在 log 定义之后、safe_name 之前）
 
 DEFAULT_APP_CONFIG: dict[str, Any] = {
-    "default_language": " zh-CN",
+    "default_language": "zh-CN",
     "console": {
         "prefix": "/",
         "allow_without_prefix": True,
@@ -117,6 +117,46 @@ def safe_name(name: str, *, max_length: int = 64) -> str:
     if not cleaned:
         raise ValueError("invalid plugin name")
     return cleaned[:max_length]
+
+
+def _cause_chain(exc: BaseException) -> list[BaseException]:
+    """沿 ``__cause__`` / ``__context__`` 收集整条异常链（去环）。"""
+    out: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        out.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    return out
+
+
+def describe_error(err: BaseException) -> str:
+    """把插件加载 / 装配失败渲染成多行的、可行动的说明。
+
+    第一行是异常本身；后面按异常链给出针对原因的提示：
+    ``ModuleNotFoundError`` → 区分第三方依赖与本地模块；``SyntaxError`` → 精确到文件与行号。
+    """
+    lines = [f"{err}"]
+    hints: list[str] = []
+    seen: set[str] = set()
+    for exc in _cause_chain(err):
+        if isinstance(exc, ModuleNotFoundError) and getattr(exc, "name", None):
+            top = exc.name.split(".", 1)[0] if exc.name else str(type(exc))
+            hint = (
+                f"缺少模块 {exc.name!r}：若是第三方库，先安装它（python -m pip install {top}）；"
+                f"若是你自己的插件包 / 模块，检查目录名与 import 路径是否一致"
+            )
+        elif isinstance(exc, SyntaxError) and getattr(exc, "filename", None):
+            hint = f"语法错误：{exc.filename}:{exc.lineno}: {exc.msg}"
+        else:
+            continue
+        if hint not in seen:
+            seen.add(hint)
+            hints.append(hint)
+    for hint in hints:
+        lines.append(f"  ↳ {hint}")
+    return "\n".join(lines)
 
 
 def _opt_str(value: Any) -> str | None:
@@ -758,7 +798,7 @@ class FcatbotApp:
         # 把 loader 记录的失败打到控制台/日志，不要让错误"只存在于对象属性里"
         if self._loader.last_result and self._loader.last_result.errors:
             for err in self._loader.last_result.errors:
-                log.error("插件加载失败: %s", err)
+                log.error("%s", describe_error(err))
             if not plugin_classes:
                 log.error(
                     "所有插件都加载失败，宿主将以无插件状态继续运行；"
@@ -773,6 +813,14 @@ class FcatbotApp:
                 self._ensure_plugin_configs(plugin_classes)
                 result = self._pm.register_plugins(plugin_classes)
                 log.info("Activated: %s", getattr(result, "activated", "?"))
+                # 装配期错误（依赖缺失 / init 失败 / activate 失败）逐条给出可行动的说明
+                for perr in getattr(result, "errors", None) or []:
+                    log.error(
+                        "插件装配失败: [%s] %s", getattr(perr, "phase", "?"), perr
+                    )
+                    cause = getattr(perr, "cause", None)
+                    if cause is not None and cause is not perr:
+                        log.error("%s", describe_error(cause))
             except Exception:
                 log.exception("register_plugins failed")
                 raise
@@ -860,7 +908,7 @@ class FcatbotApp:
                 session_ttl=self._webui_config["session_ttl"],
                 cookie_secure=self._webui_config["cookie_secure"],
                 log_handler=console_handler,
-                access_log_level=logging.DEBUG if self._debug else logging.WARN,
+                access_log_level=logging.WARN,
             )
             # 在 WebUI 启动**前**打印（可能自动生成的）访问密码到本地可信控制台。
             # 必须走 console_print 直写终端而非 logging: WebUI 的日志处理器会把

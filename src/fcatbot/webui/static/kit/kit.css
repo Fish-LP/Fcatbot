@@ -1,0 +1,167 @@
+/* =========================================================
+   Fcatbot 插件页共享组件（kit.css）
+   由框架在 /static/kit/ 下提供；插件页通过绝对路径引用：
+     <link rel="stylesheet" href="/static/kit/kit.css">
+     <script src="/static/kit/kit.js"></script>
+   主题：与控制台共用 localStorage['fcatbot.theme']（同源），
+   kit.js 启动时自动把 data-theme 设到 <html> 上。
+   组件类名一律以 .k- 前缀，避免与页面自有样式冲突。
+   ========================================================= */
+
+:root {
+  /* 页面未加载 kit.js 时也有可用的暗色缺省（与 base.css 一致） */
+  --bg: #141418;
+  --surface: #1b1b21;
+  --surface-2: #22222a;
+  --hover: #282830;
+  --line: #33333d;
+  --text: #e9e9ef;
+  --text-2: #9d9dab;
+  --text-3: #6a6a78;
+  --accent: #7d99ff;
+  --accent-hover: #93aaff;
+  --accent-fg: #12121a;
+  --accent-soft: rgba(125, 153, 255, .14);
+  --danger: #ff6b62;
+  --warning: #e8b06a;
+  --success: #6cc98a;
+  --shadow-1: 0 4px 16px rgba(0, 0, 0, .28);
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+/* ---------- 基础 ---------- */
+.k-page {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.k-page h1 { font-size: 18px; margin: 0; }
+.k-page h2 { font-size: 15px; margin: 0 0 8px; color: var(--text-2); font-weight: 600; }
+
+.k-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px;
+}
+
+.k-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.k-row.k-between { justify-content: space-between; }
+.k-col { display: flex; flex-direction: column; gap: 8px; }
+.k-grow { flex: 1 1 auto; min-width: 0; }
+
+/* ---------- 控件 ---------- */
+.k-input, .k-select, .k-textarea {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+  font-family: inherit;
+  outline: none;
+  min-width: 0;
+}
+.k-input:focus, .k-select:focus, .k-textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.k-textarea { resize: vertical; min-height: 60px; }
+
+.k-btn {
+  appearance: none;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 7px 14px;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background .12s, border-color .12s;
+  white-space: nowrap;
+}
+.k-btn:hover { background: var(--hover); border-color: var(--accent-line, var(--accent)); }
+.k-btn:disabled { opacity: .5; cursor: not-allowed; }
+.k-btn.k-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+.k-btn.k-primary:hover { background: var(--accent-hover); }
+.k-btn.k-danger { color: var(--danger); border-color: var(--danger-line); }
+.k-btn.k-sm { padding: 4px 10px; font-size: 12px; }
+
+.k-label { font-size: 12px; color: var(--text-2); }
+
+/* ---------- 状态条 ---------- */
+.k-status {
+  font-size: 12.5px;
+  color: var(--text-2);
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  display: none;
+}
+.k-status.k-show { display: block; }
+.k-status.is-ok { color: var(--success); border-color: rgba(108, 201, 138, .35); }
+.k-status.is-err { color: var(--danger); border-color: rgba(255, 107, 98, .35); }
+.k-status.is-warn { color: var(--warning); border-color: rgba(232, 176, 106, .35); }
+
+/* ---------- 徽标 ---------- */
+.k-badge {
+  display: inline-block;
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--text-2);
+  background: var(--surface-2);
+}
+.k-badge.k-ok { color: var(--success); border-color: rgba(108, 201, 138, .4); }
+.k-badge.k-err { color: var(--danger); border-color: rgba(255, 107, 98, .4); }
+.k-badge.k-warn { color: var(--warning); border-color: rgba(232, 176, 106, .4); }
+.k-badge.k-accent { color: var(--accent); border-color: var(--accent-soft); background: var(--accent-soft); }
+
+/* ---------- 表格 ---------- */
+.k-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.k-table th {
+  text-align: left;
+  color: var(--text-3);
+  font-weight: 500;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.k-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line-soft, rgba(255,255,255,.05));
+  vertical-align: top;
+  word-break: break-word;
+}
+.k-table tr:hover td { background: var(--hover); }
+
+/* ---------- 空状态 / 统计卡 ---------- */
+.k-empty { color: var(--text-3); font-size: 13px; padding: 18px; text-align: center; }
+.k-stats { display: flex; gap: 10px; flex-wrap: wrap; }
+.k-stat {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 14px;
+  min-width: 110px;
+}
+.k-stat .k-num { font-size: 20px; font-weight: 700; }
+.k-stat .k-cap { font-size: 12px; color: var(--text-3); margin-top: 2px; }
+
+/* ---------- 时间与代码 ---------- */
+.k-time { color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
+.k-mono { font-family: var(--mono); font-size: 12.5px; }
+
+/* ---------- 滚动容器 ---------- */
+.k-scroll { overflow: auto; }
+.k-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.k-scroll::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }

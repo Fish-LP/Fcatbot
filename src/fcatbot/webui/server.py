@@ -1031,9 +1031,22 @@ class WebUI:
             handler, params = matched
             for key, value in params.items():
                 request.match_info[key] = value
-            result = handler(request)
-            if inspect.isawaitable(result):
-                result = await result
+            try:
+                result = handler(request)
+                if inspect.isawaitable(result):
+                    result = await result
+            except web.HTTPException:
+                raise
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # 插件处理器抛异常时返回 JSON 500（而不是让前端拿到 HTML 错误页）；
+                # 约定错误形态 {"ok": false, "message": ...}。
+                log.exception("插件 %s 的 WebUI 处理器失败: %s", name, path)
+                return web.json_response(
+                    {"ok": False, "message": f"{type(exc).__name__}: {exc}"},
+                    status=500,
+                )
             return result
 
         # 再尝试静态资源（仅 GET / HEAD）

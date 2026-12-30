@@ -175,11 +175,13 @@ from pathlib import Path
 from typing import Any, ClassVar, Iterable, Mapping
 
 from pluginforge import BasePlugin
+from pydantic import BaseModel, ValidationError
 
 from fcatbot.adapter.transports import Transport
 from fcatbot.kernel.events import Event, EventBus
 from fcatbot.kernel.permissions import EventTranslator, PermissionService
 from fcatbot.kernel.services import ServiceRegistry
+from fcatbot.utils.color import Color
 
 
 class FcatbotPlugin(BasePlugin):
@@ -289,6 +291,19 @@ class FcatbotPlugin(BasePlugin):
     default_config: dict[str, Any]
     # 如果设置了 `default_config` 而没有 `config_schema` 会自动生成简单的单层模式 `config_schema`
 
+    # ==================== 子类可覆盖：强类型配置 ====================
+    #
+    # 声明 ``config_model = MyConfig``（``MyConfig`` 是任意 pydantic 模型，推荐继承
+    # ``fcatbot.PluginConfig``）后，框架接管三件事，插件不再需要覆写 ``init()``：
+    #
+    #   1. ``self.config`` 在 ``init()`` 中变成 ``MyConfig.model_validate(plugin_config)``；
+    #   2. 未声明 ``default_config`` 时，按模型字段默认值自动生成默认配置文件；
+    #   3. 跳过 PluginForge 的弱类型 ``config_schema`` 校验（模型自身已做强校验）。
+    #
+    # 与 ``default_config`` / ``config_schema`` 的关系：显式声明的 ``default_config``
+    # 优先于自动生成；``config_model`` 与手写的 ``config_schema`` 不要同时使用。
+    config_model: ClassVar[type[BaseModel] | None] = None
+
     # 目标主机标识：PluginForge 用它区分不同宿主的插件。
     target_application = "fcatbot"
 
@@ -322,7 +337,12 @@ class FcatbotPlugin(BasePlugin):
 
     def __init__(self) -> None:
         super().__init__()
-        if hasattr(self, "default_config") and not hasattr(self, "config_schema"):
+        if self.config_model is not None:
+            # 强类型配置：默认值按模型字段推导，弱类型 schema 校验交给模型自身。
+            if not hasattr(self, "default_config"):
+                self.default_config = defaults_from_model(self.config_model)
+            self.config_schema = None
+        elif hasattr(self, "default_config") and not hasattr(self, "config_schema"):
             self.config_schema = {k: type(v) for k, v in self.default_config.items()}
 
     # ==================== 异步侧 · 生命周期钩子 ====================
@@ -441,6 +461,23 @@ class FcatbotPlugin(BasePlugin):
         不要用 ``logging.getLogger(__name__)``——热重载时会丢失命名空间。
         """
         return logging.getLogger(f"plugin.{self.name}")
+
+    def log_loaded(self) -> None:
+        """记录一条「插件 vX.Y.Z 已加载」的标准日志（绿色高亮，含描述）。
+
+        五个业务插件曾各自复制同一段 ``self.log.info("%s%s v%s 已加载%s", Color.Green, …)``，
+        统一收敛到这里；``description`` 非空时追加在行尾。
+        """
+        description = (self.description or "").strip()
+        suffix = f" —— {description}" if description else ""
+        self.log.info(
+            "%s%s v%s 已加载%s%s",
+            Color.Green,
+            self.name,
+            self.version,
+            Color.Reset,
+            suffix,
+        )
 
     async def publish(self, name: str, data: Any = None, **metadata: Any) -> None:
         """以本插件为 source 发布一个事件到事件总线。
@@ -745,9 +782,20 @@ class FcatbotPlugin(BasePlugin):
             纯同步赋值即可；异步初始化放 :meth:`on_load`。
             运行时每次启用都会重跑本方法（全新实例），
             配置解析可以放心放在这里。
+
+            声明了 :attr:`config_model` 的插件，``self.config`` 在这里是
+            ``config_model.model_validate(plugin_config or {})``——YAML 里的类型
+            错误 / 未知字段会在此抛 ``ValidationError``，由上层记为装配失败；
+            未声明时 ``self.config`` 就是原始 ``dict``。
         """
         self.app_config = app_config
-        self.config = plugin_config
+        if self.config_model is not None:
+            try:
+                self.config = self.config_model.model_validate(plugin_config or {})
+            except ValidationError as exc:
+                raise PluginConfigError(self.name, exc) from exc
+        else:
+            self.config = plugin_config
 
     def activate(self) -> None:
         """在插件激活时调用。
@@ -804,14 +852,6 @@ class FcatbotPlugin(BasePlugin):
         """
         return None
 
-    def get_routes(self) -> list:
-        """返回要挂载的 FastAPI 路由器。可选。
-
-        Returns:
-            FastAPI ``APIRouter`` 实例列表；无路由时返回空列表。
-        """
-        return []
-
     def get_frontend_manifest(self) -> dict[str, Any] | None:
         """返回前端 UI 组件的清单。可选。
 
@@ -838,3 +878,85 @@ class FcatbotPlugin(BasePlugin):
             路径字符串；如果没有迁移则返回 None。
         """
         return None
+
+
+# ======================================================================
+# 强类型配置辅助
+# ======================================================================
+
+
+def _format_validation_error(exc: Exception) -> str:
+    """把 pydantic ``ValidationError`` 压成逐字段的多行文本（供日志与异常消息）。"""
+    lines: list[str] = []
+    if isinstance(exc, ValidationError):
+        for err in exc.errors():
+            loc = ".".join(str(p) for p in err.get("loc", ())) or "<根>"
+            msg = err.get("msg", "")
+            got = err.get("type", "")
+            lines.append(f"  - {loc}: {msg}（{got}）")
+        if exc.title and exc.title != "validation":
+            lines.append(f"（模型：{exc.title}）")
+    else:
+        lines.append(f"  - {type(exc).__name__}: {exc}")
+    return "\n".join(lines)
+
+
+class PluginConfigError(RuntimeError):
+    """插件配置校验失败——消息里带 YAML 文件位置与逐字段原因。
+
+    由 :meth:`FcatbotPlugin.init` 在 ``config_model`` 校验失败时抛出；
+    ``__cause__`` 保留原始 ``ValidationError``。
+    """
+
+    def __init__(self, plugin_name: str, exc: Exception) -> None:
+        self.plugin_name = plugin_name
+        self.detail = _format_validation_error(exc)
+        super().__init__(
+            f"插件 {plugin_name} 配置校验失败，请检查 config/plugins/{plugin_name}.yaml：\n"
+            f"{self.detail}"
+        )
+
+
+def _yaml_plain(value: Any) -> Any:
+    """把默认值转成可被 ``yaml.safe_load`` 原样读回的纯数据。
+
+    pydantic 模型里常见的 ``tuple`` 若直接 ``yaml.dump`` 会写成 ``!!python/tuple``，
+    而 PluginForge 读插件配置用的是 ``safe_load``——那会解析失败并静默丢掉整份配置。
+    """
+    from enum import Enum
+    from pathlib import Path
+
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (tuple, set, frozenset)):
+        return [_yaml_plain(v) for v in value]
+    if isinstance(value, list):
+        return [_yaml_plain(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _yaml_plain(v) for k, v in value.items()}
+    if isinstance(value, BaseModel):
+        return _yaml_plain(value.model_dump(mode="json"))
+    return value
+
+
+def defaults_from_model(model: type[BaseModel]) -> dict[str, Any]:
+    """把 pydantic 模型的字段默认值转成可写入 YAML 的 ``default_config`` 字典。
+
+    规则：
+    - 必填字段（无默认值）不出现在结果里——它们由用户在配置文件中提供；
+    - ``default_factory`` 会被调用一次取值；
+    - ``config_version``（:class:`~fcatbot.kernel.stone.PluginConfig` 的迁移版本号）
+      不写入——它是框架维护的内部字段，不该出现在用户可编辑的默认配置里；
+    - 取值会经过 :func:`_yaml_plain` 规整（tuple → list、Enum → 值、Path → str），
+      保证写出的 YAML 能被 ``yaml.safe_load`` 读回。
+    """
+    defaults: dict[str, Any] = {}
+    for name, field in model.model_fields.items():
+        if name == "config_version":
+            continue
+        if field.is_required():
+            continue
+        defaults[name] = _yaml_plain(field.get_default(call_default_factory=True))
+    return defaults

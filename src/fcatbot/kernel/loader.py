@@ -84,6 +84,8 @@ class PluginLoader:
         self._enable_zip = enable_zip
         self._load_timeout = float(load_timeout)
         self._zip_lock = threading.RLock()
+        #: 由本加载器执行过的模块名（区别于被外部 import 机制抢先加载的模块）
+        self._executed: set[str] = set()
         self.last_result: DiscoverResult | None = None
 
     @property
@@ -145,6 +147,23 @@ class PluginLoader:
     def _discover(self) -> DiscoverResult:
         out = DiscoverResult()
         seen: set[str] = set()
+        #: 本轮加载成功的 entry 名（供延后重试判断依赖是否已就绪）
+        loaded_names: set[str] = set()
+        #: 本轮确定失败（非「兄弟插件尚未加载」原因）的 entry 名
+        failed_names: set[str] = set()
+
+        # 同目录下全部 entry 名（包 / 单文件 / ZIP），用于识别「因加载顺序而
+        # 暂时导入不到的兄弟插件」——见 :meth:`_missing_siblings`。
+        sibling_names: set[str] = set()
+        for directory in self._plugin_dirs:
+            if directory.is_dir():
+                for entry in directory.iterdir():
+                    entry_name = self._entry_to_name(entry)
+                    if entry_name is not None:
+                        sibling_names.add(entry_name)
+
+        # 延后重试队列：``(name, entry, last_error)``。
+        deferred: list[tuple[str, Path, PluginLoadError]] = []
 
         for directory in self._plugin_dirs:
             if not directory.exists():
@@ -167,34 +186,110 @@ class PluginLoader:
                     loaded = self._load_classes_by_name(name)
                 except KeyboardInterrupt:
                     raise
+                except PluginLoadError as exc:
+                    missing = self._missing_siblings(exc, sibling_names)
+                    if missing and not (missing & failed_names):
+                        # 只是依赖的兄弟插件还没轮到加载（例如按字母序排在
+                        # 后面的 ``adapter`` 包）：先记下，本轮扫完后重试。
+                        deferred.append((name, entry, exc))
+                        continue
+                    failed_names.add(name)
+                    out.errors.append(exc)
+                    log.exception("Failed to load plugin from %s", entry)
+                    continue
                 except BaseException as exc:
                     # 包括 SystemExit：单个插件不能终止整轮扫描
-                    err = (
-                        exc
-                        if isinstance(exc, PluginLoadError)
-                        else PluginLoadError(name, f"{type(exc).__name__}: {exc}")
-                    )
+                    failed_names.add(name)
+                    err = PluginLoadError(name, f"{type(exc).__name__}: {exc}")
                     out.errors.append(err)
                     log.exception("Failed to load plugin from %s", entry)
                     continue
 
-                if not loaded:
-                    out.errors.append(
-                        PluginLoadError(name, "no BasePlugin subclass found")
-                    )
-                    log.warning("No BasePlugin subclass found in %s", entry)
-                    continue
+                self._collect_loaded(name, entry, loaded, out, failed_names)
+                loaded_names.add(name)
 
-                for cls in loaded:
-                    out.classes.append(cls)
-                    log.info(
-                        "Discovered plugin: %s -> %s (from %s)",
-                        name,
-                        cls.__name__,
-                        entry,
+        # ---- 延后重试 ----
+        # 每轮只重试「所缺兄弟插件已经加载成功」的条目；只要有一轮取得进展就
+        # 继续，直到队列为空或再无进展（此时剩余的都是真正的错误）。
+        while deferred:
+            progress = False
+            still: list[tuple[str, Path, PluginLoadError]] = []
+            for name, entry, last_err in deferred:
+                missing = self._missing_siblings(last_err, sibling_names)
+                if missing & failed_names or not (missing & loaded_names):
+                    # 依赖的兄弟插件确定加载失败 → 本插件也无法加载
+                    failed_names.add(name)
+                    out.errors.append(last_err)
+                    log.exception("Failed to load plugin from %s", entry)
+                    continue
+                try:
+                    loaded = self._load_classes_by_name(name)
+                except KeyboardInterrupt:
+                    raise
+                except PluginLoadError as exc:
+                    still.append((name, entry, exc))
+                    continue
+                except BaseException as exc:
+                    failed_names.add(name)
+                    out.errors.append(
+                        PluginLoadError(name, f"{type(exc).__name__}: {exc}")
                     )
+                    log.exception("Failed to load plugin from %s", entry)
+                    continue
+                self._collect_loaded(name, entry, loaded, out, failed_names)
+                loaded_names.add(name)
+                progress = True
+            deferred = still
+            if not progress:
+                break
+        for name, entry, err in deferred:
+            failed_names.add(name)
+            out.errors.append(err)
+            log.exception("Failed to load plugin from %s", entry)
 
         return out
+
+    @staticmethod
+    def _collect_loaded(
+        name: str,
+        entry: Path,
+        loaded: list[type[BasePlugin]],
+        out: DiscoverResult,
+        failed_names: set[str],
+    ) -> None:
+        if not loaded:
+            failed_names.add(name)
+            out.errors.append(PluginLoadError(name, "no BasePlugin subclass found"))
+            log.warning("No BasePlugin subclass found in %s", entry)
+            return
+        for cls in loaded:
+            out.classes.append(cls)
+            log.info(
+                "Discovered plugin: %s -> %s (from %s)",
+                name,
+                cls.__name__,
+                entry,
+            )
+
+    @staticmethod
+    def _missing_siblings(err: BaseException, sibling_names: set[str]) -> set[str]:
+        """沿异常链找出「导入失败的模块」中属于同目录兄弟插件的那些。
+
+        只认 :class:`ModuleNotFoundError`，且 ``name`` 的首段必须是同目录下的
+        插件 entry。其它异常（插件自身语法错误、第三方依赖缺失等）一律不算——
+        那些重试也没有意义。
+        """
+        missing: set[str] = set()
+        visited: set[int] = set()
+        cur: BaseException | None = err
+        while cur is not None and id(cur) not in visited:
+            visited.add(id(cur))
+            if isinstance(cur, ModuleNotFoundError) and cur.name:
+                top = cur.name.split(".", 1)[0]
+                if top in sibling_names:
+                    missing.add(top)
+            cur = cur.__cause__ or cur.__context__
+        return missing
 
     # ---------- 内部: 源发现 ----------
 
@@ -287,15 +382,37 @@ class PluginLoader:
             raise PluginLoadError(name, "all candidates failed (unknown reason)")
         if isinstance(last_err, PluginLoadError):
             raise last_err
-        raise PluginLoadError(
+        # 显式挂上 __cause__：让调用方能沿异常链识别「兄弟插件尚未加载」这类
+        # 可延后重试的失败（见 _missing_siblings），而不是只拿到一句字符串。
+        err = PluginLoadError(
             name,
             f"all candidates failed; last error: "
             f"{type(last_err).__name__}: {last_err}",
         )
+        err.__cause__ = last_err
+        raise err
 
     def _load_module(self, name: str, path: Path, kind: str) -> ModuleType:
         if kind == "zip":
             return self._load_from_zip(path, name)
+
+        # 如果该模块已经被**常规 import 机制**加载过（plugins 目录在 sys.path 上，
+        # 先扫描的插件 import 兄弟包时会触发），必须直接复用：重新执行同一份
+        # 源码会产生第二套类对象，造成跨插件的 isinstance / 类身份分裂。
+        # 由本加载器自己加载过的模块不复用——热重载要求重新执行。
+        expected = (
+            (path / "__init__.py").resolve() if kind == "package" else path.resolve()
+        )
+        existing = sys.modules.get(name)
+        existing_file = getattr(existing, "__file__", None)
+        if (
+            existing is not None
+            and name not in self._executed
+            and existing_file
+            and Path(existing_file).resolve() == expected
+        ):
+            log.debug("Reuse externally imported module '%s' (%s)", name, existing_file)
+            return existing
 
         self._clean_module_cache(name)
         self._clear_pycache(path)
@@ -320,6 +437,7 @@ class PluginLoader:
             except BaseException:
                 sys.modules.pop(name, None)
                 raise
+            self._executed.add(name)
             return module
 
         return self._exec_with_timeout(name, _do_load)

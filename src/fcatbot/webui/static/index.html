@@ -353,6 +353,10 @@
         state.theme = theme;
         document.documentElement.setAttribute('data-theme', theme);
         try { localStorage.setItem(THEME_KEY, theme); } catch (_) { }
+        // 通知所有插件页 iframe（kit.js 监听 fcatbot:theme 消息）
+        document.querySelectorAll('iframe').forEach(fr => {
+          try { fr.contentWindow.postMessage({ type: 'fcatbot:theme', theme: theme }, '*'); } catch (_) { }
+        });
 
         ansiPalette = ANSI_PALETTES[theme] || ANSI_PALETTES.dark;
 

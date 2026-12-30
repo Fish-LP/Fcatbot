@@ -67,6 +67,31 @@ class EventTranslator(Protocol):
         ...
 
 
+def translator_get(obj: Any, key: str) -> Any:
+    """从翻译器要处理的事件数据里宽进取值：先属性、再 ``dict``、再 pydantic ``model_dump``。
+
+    各平台的 :class:`EventTranslator` 实现面对的事件模型形态不一（pydantic 模型 /
+    ``dict`` / 普通对象），统一走这里依次回退取值；``obj`` 为 ``None`` 或取不到时
+    返回 ``None``。模块级函数——各翻译器不必再各自复制一份 ``_get``。
+    """
+    if obj is None:
+        return None
+    value = getattr(obj, key, None)
+    if value is not None:
+        return value
+    if isinstance(obj, Mapping):
+        return obj.get(key)
+    dump = getattr(obj, "model_dump", None)
+    if callable(dump):
+        try:
+            data = dump()
+        except Exception:
+            return None
+        if isinstance(data, Mapping):
+            return data.get(key)
+    return None
+
+
 # =====================================================================
 # 后端协议: 一个权限后端必须提供的最小能力
 # =====================================================================

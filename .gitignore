@@ -237,4 +237,4 @@ tests/adapter/*
 diff.txt
 tests/test_history_webui.py
 tests/test_sydney_plugin.py
-uv.lock
+plugins_BAK

@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 __all__ = ["ArgParseError", "CommandArgs"]
@@ -33,8 +34,9 @@ _BOOL_FALSE = frozenset({"false", "f", "no", "n", "0", "deny"})
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 
 
-class ArgParseError(ValueError):
-    """参数解析失败（缺参、类型不符等）。"""
+# 参数解析失败异常与 :mod:`fcatbot.utils.unixargs` 共用同一个类，
+# 避免同一个名字两份定义（两处异常互不兼容，调用方没法统一 except）。
+from fcatbot.utils.unixargs import ArgParseError  # noqa: E402  (re-export)
 
 
 class CommandArgs:
@@ -200,12 +202,18 @@ class CommandArgs:
 
     @staticmethod
     def parse_duration(text: str) -> Optional[int]:
-        """``1d2h30m`` → 秒；纯数字视为秒；支持 s/m/h/d/w；非法返回 None。"""
+        """``1d2h30m`` → 秒；纯数字视为秒；支持 s/m/h/d/w 与中文单位；非法返回 None。
+
+        中文单位（解析前归一成字母单位）：``半``=0.5、``秒``=s、``分/分钟``=m、
+        ``小时/时``=h、``天/日``=d、``周/星期``=w。例如 ``1小时30分``、``半小时``、
+        ``2天`` 均可解析；不含任何单位的中文文本返回 None。
+        """
         text = text.strip().lower()
         if not text:
             return None
         if text.isdigit():
             return int(text)
+        text = CommandArgs._normalize_cn_duration(text)
         total = 0
         number = ""
         for ch in text:
@@ -220,6 +228,73 @@ class CommandArgs:
         if number:  # 结尾裸数字视为秒
             total += int(number)
         return total or None
+
+    #: 中文时长单位 → 字母单位（长键在前，避免「分钟」被「分」截断）
+    _CN_DURATION_MAP: Tuple[Tuple[str, str], ...] = (
+        ("分钟", "m"),
+        ("小时", "h"),
+        ("星期", "w"),
+        ("分半", "m5"),  # 占位：先替换长词，「X分半」特例在下面处理
+        ("秒", "s"),
+        ("分", "m"),
+        ("时", "h"),
+        ("天", "d"),
+        ("日", "d"),
+        ("周", "w"),
+    )
+
+    #: 中文数字（解析时长用；「十」按 10/几十几 处理）
+    _CN_DIGITS: Dict[str, int] = {
+        "一": 1,
+        "两": 2,
+        "二": 2,
+        "三": 3,
+        "四": 4,
+        "五": 5,
+        "六": 6,
+        "七": 7,
+        "八": 8,
+        "九": 9,
+    }
+
+    @staticmethod
+    def _cn_num_to_arabic(text: str) -> str:
+        """「十分钟」→「10分钟」，「一刻」不处理。支持 十 / 十五 / 三十。"""
+
+        def _conv(run: str) -> str:
+            if "十" in run:
+                left, _, right = run.partition("十")
+                left_num = CommandArgs._CN_DIGITS.get(left, 1) if left else 1
+                right_num = CommandArgs._CN_DIGITS.get(right, 0) if right else 0
+                return str(left_num * 10 + right_num)
+            return "".join(str(CommandArgs._CN_DIGITS[c]) for c in run)
+
+        return re.sub(
+            r"[一两二三四五六七八九十]{1,3}", lambda m: _conv(m.group()), text
+        )
+
+    @staticmethod
+    def _normalize_cn_duration(text: str) -> str:
+        """把中文时长单位归一成 ``1h30m`` 形态；无法归一的原文返回。"""
+        if not any("\u4e00" <= ch <= "\u9fff" for ch in text):
+            return text
+        text = CommandArgs._cn_num_to_arabic(text)
+        text = text.replace("个", "")  # 量词：三个小时 → 三小时
+        # 「半」只在单位前才有意义：半小时 → 0.5h、一分半 → 90s 特例
+        text = text.replace("分半", "m30s").replace("时半", "h30m").replace("半", "0.5")
+        for cn, en in CommandArgs._CN_DURATION_MAP:
+            if cn != "分半":
+                text = text.replace(cn, en)
+        if "0.5" in text:
+            # 0.5h / 0.5m / 0.5d → 换算成秒级小数：parse_duration 不支持小数，
+            # 这里直接换成对应秒数（0.5h=1800s 等）
+            def _half(match: "re.Match[str]") -> str:
+                unit = match.group(1)
+                seconds = {"s": 0.5, "m": 30, "h": 1800, "d": 43200, "w": 302400}[unit]
+                return str(int(seconds))
+
+            text = re.sub(r"0\.5([smhdw])", _half, text)
+        return text
 
     @staticmethod
     def parse_context(tokens: Iterable[str]) -> Tuple[Dict[str, str], List[str]]:
@@ -308,3 +383,18 @@ class CommandArgs:
             if hit:
                 return True
         return False
+
+
+# ======================================================================
+# 模块级别名：插件作者不必接触 CommandArgs 类即可使用这些解析器
+# （lp_commands.py 内部也正是这样用的）
+# ======================================================================
+
+parse_bool = CommandArgs.parse_bool
+parse_int = CommandArgs.parse_int
+parse_duration = CommandArgs.parse_duration
+parse_context = CommandArgs.parse_context
+normalize_context = CommandArgs.normalize_context
+fmt_duration = CommandArgs.fmt_duration
+fmt_remain = CommandArgs.fmt_remain
+fmt_context = CommandArgs.fmt_context

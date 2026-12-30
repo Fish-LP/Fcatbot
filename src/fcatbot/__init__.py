@@ -15,6 +15,15 @@ from fcatbot.adapter.transports import (
 )
 from fcatbot.builtin import AdminCommands
 from fcatbot.frontend.console import ConsoleApp, console_print
+from fcatbot.kernel.args import (
+    CommandArgs,
+    fmt_duration,
+    fmt_remain,
+    parse_bool,
+    parse_context,
+    parse_duration,
+    parse_int,
+)
 from fcatbot.kernel.commands import (
     CommandConflict,
     CommandContext,
@@ -44,8 +53,9 @@ from fcatbot.kernel.permissions import (
     LuckPermsAdapter,
     NullPermissionService,
     PermissionService,
+    translator_get,
 )
-from fcatbot.kernel.plugins import FcatbotPlugin
+from fcatbot.kernel.plugins import FcatbotPlugin, PluginConfigError, defaults_from_model
 from fcatbot.kernel.services import (
     ServiceConflict,
     ServiceError,
@@ -55,9 +65,12 @@ from fcatbot.kernel.services import (
 )
 from fcatbot.kernel.stone import PluginConfig, PluginData
 from fcatbot.tools.client import APIClient, ApiRequest
+from fcatbot.utils.unixargs import ArgParseError, ParsedArgs, UnixParser, parse_unix
 
 __all__ = [
     # 事件
+    "ArgParseError",
+    "CommandArgs",
     "Event",
     "EventBus",
     "on_event",
@@ -84,6 +97,7 @@ __all__ = [
     "NullPermissionService",
     "AllowAllPermissionService",
     "LuckPermsAdapter",
+    "translator_get",
     # 服务
     "ServiceRegistry",
     "ServiceInfo",
@@ -92,6 +106,18 @@ __all__ = [
     "ServiceConflict",
     # 插件基类
     "FcatbotPlugin",
+    # 小工具（unix 参数解析 / 布尔 / 整数 / 时长）
+    "UnixParser",
+    "ParsedArgs",
+    "parse_unix",
+    "parse_bool",
+    "parse_int",
+    "parse_duration",
+    "parse_context",
+    "fmt_duration",
+    "fmt_remain",
+    "PluginConfigError",
+    "defaults_from_model",
     # 适配器连接件（M4）
     "Transport",
     "TransportError",
@@ -113,5 +139,5 @@ __all__ = [
     "PluginData",
 ]
 
-__version__ = "4.3.1"
+__version__ = "4.3.2"
 __api_version__ = "1"
