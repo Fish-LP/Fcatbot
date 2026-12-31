@@ -172,15 +172,17 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from typing import Any, ClassVar, Iterable, Mapping
+from typing import Any, Callable, ClassVar, Iterable, Mapping
 
 from pluginforge import BasePlugin
 from pydantic import BaseModel, ValidationError
 
 from fcatbot.adapter.transports import Transport
 from fcatbot.kernel.events import Event, EventBus
+from fcatbot.kernel.identity import IdentityRegistry, IdentityView
 from fcatbot.kernel.permissions import EventTranslator, PermissionService
 from fcatbot.kernel.services import ServiceRegistry
+from fcatbot.kernel.userdata import ScopedUserData, UserDataStore
 from fcatbot.utils.color import Color
 
 
@@ -277,6 +279,10 @@ class FcatbotPlugin(BasePlugin):
     _data_dir: Path
     _config_file: Path
     _debug: bool
+    #: 统一身份注册表 / 用户数据仓库（框架级基础设施，见 kernel/identity.py、kernel/userdata.py）
+    _identity: "IdentityRegistry"  # 裸注册表，框架内部用
+    _userdata: "UserDataStore"  # 裸仓库，框架内部用
+    _scoped_userdata: "ScopedUserData | None"
 
     # 由 create_task 惰性初始化的任务集合；插件停用时由 cancel_tasks 清空。
     _tasks: set[asyncio.Task]
@@ -337,6 +343,7 @@ class FcatbotPlugin(BasePlugin):
 
     def __init__(self) -> None:
         super().__init__()
+        self._scoped_userdata = None
         if self.config_model is not None:
             # 强类型配置：默认值按模型字段推导，弱类型 schema 校验交给模型自身。
             if not hasattr(self, "default_config"):
@@ -760,6 +767,48 @@ class FcatbotPlugin(BasePlugin):
         """
         self._data_dir.mkdir(parents=True, exist_ok=True)
         return self._data_dir
+
+    # ==================== 统一身份 / 用户数据（框架级） ====================
+    #
+    # 跨平台身份统一是框架能力：每个 (platform, account_id) 归到一个内部 uid；
+    # 用户维度的数据一律挂在 uid 上（self.userdata），多个账号绑定后自动共享。
+    # 账号的「合并 / 解绑」是专门插件（AccountLink）提供的功能；本插件只需
+    # 为自己的数据注册合并方案（register_merge_strategy）。
+
+    @property
+    def identity(self) -> IdentityView:
+        """统一身份的**只读**视图（不能合并 / 解绑）。"""
+        return IdentityView(self._identity)
+
+    @property
+    def userdata(self) -> ScopedUserData:
+        """本插件的用户数据视图（只认自己的命名空间，字段名不带前缀）。"""
+        if self._scoped_userdata is None:
+            self._scoped_userdata = ScopedUserData(self._userdata, self.name)
+        return self._scoped_userdata
+
+    def uid_of(self, platform: str, account_id: Any, *, nickname: str = "") -> str:
+        """``(platform, account_id)`` → 统一 uid（未登记会自动建档）。"""
+        return self._identity.ensure(platform, str(account_id), nickname=nickname)
+
+    def uid_of_message(self, msg: Any) -> str:
+        """MainChat 的 :class:`ChatMessage` → 统一 uid（自动登记）。"""
+        return self._identity.ensure(
+            getattr(msg, "platform", ""),
+            str(getattr(msg, "user_id", "")),
+            nickname=getattr(msg, "user_name", "") or "",
+        )
+
+    def register_merge_strategy(
+        self, strategy: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]
+    ) -> None:
+        """为本插件命名空间注册数据合并方案（账号合并时由框架调用）。
+
+        ``strategy(target_fields, source_fields) -> merged_fields``：入参是
+        本命名空间在保留 uid 与被并入 uid 下的全部字段（不含插件名前缀）。
+        不注册时按「同键保留目标、新键迁入」处理。
+        """
+        self.userdata.set_merge_strategy(strategy)
 
     # ==================== 同步侧 · PluginForge 钩子 ====================
     #

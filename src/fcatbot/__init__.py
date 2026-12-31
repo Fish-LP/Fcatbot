@@ -46,6 +46,7 @@ from fcatbot.kernel.events import (
     RequestEvent,
     Subscription,
 )
+from fcatbot.kernel.identity import IdentityRegistry, new_uid
 from fcatbot.kernel.integration import IntegrationLayer
 from fcatbot.kernel.loader import PluginLoader, PluginLoadError
 from fcatbot.kernel.permissions import (
@@ -64,12 +65,17 @@ from fcatbot.kernel.services import (
     ServiceRegistry,
 )
 from fcatbot.kernel.stone import PluginConfig, PluginData
+from fcatbot.kernel.userdata import UserDataStore, default_merge_strategy
 from fcatbot.tools.client import APIClient, ApiRequest
 from fcatbot.utils.unixargs import ArgParseError, ParsedArgs, UnixParser, parse_unix
 
 __all__ = [
     # 事件
     "ArgParseError",
+    "IdentityRegistry",
+    "UserDataStore",
+    "default_merge_strategy",
+    "new_uid",
     "CommandArgs",
     "Event",
     "EventBus",

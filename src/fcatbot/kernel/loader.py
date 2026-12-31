@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.machinery
 import importlib.util
 import inspect
 import logging
@@ -43,6 +44,102 @@ from pluginforge import BasePlugin
 log = logging.getLogger("fcatbot.loader")
 
 _DEFAULT_LOAD_TIMEOUT = 10.0
+
+
+class _AliasModuleLoader:
+    """把别名 ``plugins.<X>`` 指向**已加载**的真实模块 ``<X>``（不重新执行）。"""
+
+    def create_module(self, spec):
+        real = sys.modules.get(spec.name[len("plugins.") :])
+        if real is None:
+            raise ModuleNotFoundError(
+                f"No module named {real.split('.')[0]!r}",
+                name=real,
+            )
+        return real
+
+    def exec_module(self, module) -> None:
+        """模块已在真实名字下执行过，这里无需再做任何事。"""
+
+
+class PluginImportAliasFinder:
+    """兼容旧写法 ``from plugins.<X> import ...`` 的导入别名。
+
+    背景：4.3.1 时期的插件用 ``from plugins.adapter import ...``——那要求
+    ``plugins`` 的**父目录**在 ``sys.path`` 上（源码目录用 ``python -m`` 启动时
+    恰好成立），非可修改安装（wheel + 入口脚本）下必然 ``ModuleNotFoundError``。
+
+    本查找器把 ``plugins.<X>`` 映射到加载器加载的顶级模块 ``<X>``：
+
+    - **同一个模块对象**（create_module 直接返回 sys.modules 里的真实模块），
+      不重复执行源码 → 不会出现 ``plugins.adapter`` 与 ``adapter`` 两套类对象；
+    - ``plugins`` 本体映射为命名空间包（``__path__`` = 各插件目录的父目录）；
+    - 顶级名是已知插件 entry 但尚未加载时，抛 ``ModuleNotFoundError(name=<X>)``
+      ——``_missing_siblings`` 会沿异常链识别出兄弟插件并延后重试；
+    - 顶级名不是任何插件 entry 时放行给常规查找器。
+
+    由 :class:`PluginLoader` 构造时自动安装（进程内单例）。
+    """
+
+    _PREFIX = "plugins."
+
+    def __init__(self) -> None:
+        self._loaders: list["PluginLoader"] = []
+
+    def register(self, loader: "PluginLoader") -> None:
+        if loader not in self._loaders:
+            self._loaders.append(loader)
+
+    # -- importlib 协议 ------------------------------------------------
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "plugins":
+            parents = {
+                str(d.parent) for loader in self._loaders for d in loader._plugin_dirs
+            }
+            if not parents:
+                return None
+            spec = importlib.machinery.ModuleSpec(fullname, None, is_package=True)
+            spec.submodule_search_locations = sorted(parents)
+            return spec
+
+        if not fullname.startswith(self._PREFIX):
+            return None
+        real = fullname[len(self._PREFIX) :]
+
+        existing = sys.modules.get(real)
+        if existing is not None:
+            return importlib.machinery.ModuleSpec(
+                fullname,
+                _AliasModuleLoader(),
+                is_package=hasattr(existing, "__path__"),
+            )
+
+        top = real.split(".", 1)[0]
+        if self._is_plugin_entry(top):
+            # 已知插件但还没轮到加载：报「缺失兄弟插件」风格的错误，让加载器延后重试
+            raise ModuleNotFoundError(
+                f"No module named {real!r}（插件 {top!r} 尚未加载；"
+                f"plugins.{top} 是旧式别名，推荐改用 from {top} import ...）",
+                name=real,
+            )
+        return None
+
+    def _is_plugin_entry(self, top: str) -> bool:
+        return any(loader._entry_exists(top) for loader in self._loaders)
+
+
+#: 进程内唯一的别名查找器（PluginLoader 构造时自动注册）
+_ALIAS_FINDER: PluginImportAliasFinder | None = None
+
+
+def _install_alias_finder(loader: "PluginLoader") -> PluginImportAliasFinder:
+    global _ALIAS_FINDER
+    if _ALIAS_FINDER is None:
+        _ALIAS_FINDER = PluginImportAliasFinder()
+        sys.meta_path.insert(0, _ALIAS_FINDER)
+    _ALIAS_FINDER.register(loader)
+    return _ALIAS_FINDER
 
 
 class PluginLoadError(Exception):
@@ -87,6 +184,8 @@ class PluginLoader:
         #: 由本加载器执行过的模块名（区别于被外部 import 机制抢先加载的模块）
         self._executed: set[str] = set()
         self.last_result: DiscoverResult | None = None
+        # 安装 plugins.<X> → <X> 的导入别名（见 PluginImportAliasFinder）
+        _install_alias_finder(self)
 
     @property
     def plugin_dirs(self) -> list[Path]:
@@ -189,9 +288,12 @@ class PluginLoader:
                 except PluginLoadError as exc:
                     missing = self._missing_siblings(exc, sibling_names)
                     if missing and not (missing & failed_names):
-                        # 只是依赖的兄弟插件还没轮到加载（例如按字母序排在
-                        # 后面的 ``adapter`` 包）：先记下，本轮扫完后重试。
                         deferred.append((name, entry, exc))
+                        log.debug(
+                            "Deferring plugin %s: waiting for sibling(s) %s",
+                            name,
+                            ", ".join(sorted(missing)),
+                        )
                         continue
                     failed_names.add(name)
                     out.errors.append(exc)
@@ -293,6 +395,16 @@ class PluginLoader:
 
     # ---------- 内部: 源发现 ----------
 
+    def _entry_exists(self, name: str) -> bool:
+        """插件目录下是否存在名为 ``name`` 的插件源（供别名查找器判断）。"""
+        for directory in self._plugin_dirs:
+            if not directory.is_dir():
+                continue
+            for entry in directory.iterdir():
+                if self._entry_to_name(entry) == name:
+                    return True
+        return False
+
     def _entry_to_name(self, entry: Path) -> str | None:
         """把一个目录项映射为插件名；不是插件源则返回 None。"""
         if entry.is_dir():
@@ -375,7 +487,9 @@ class PluginLoader:
             except BaseException as exc:
                 last_err = exc
                 self._clean_module_cache(name)
-                log.warning("Candidate %s failed: %s", path, exc)
+                # 单候选失败可能只是"兄弟插件还没轮到加载"，是否真正失败由
+                # _discover 的延迟重试判定；这里降为 DEBUG，避免刷屏误导。
+                log.debug("Candidate %s failed: %s", path, exc)
                 continue
 
         if last_err is None:

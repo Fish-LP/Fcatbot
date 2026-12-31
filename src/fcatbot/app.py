@@ -32,6 +32,7 @@ from fcatbot.kernel.commands import CommandContext, CommandRegistry
 
 # Event 同时作为 ``fcatbot.app.Event`` 对外可见（宿主模块沿用旧引用习惯）
 from fcatbot.kernel.events import Event, EventBus
+from fcatbot.kernel.identity import IdentityRegistry
 from fcatbot.kernel.integration import IntegrationLayer
 from fcatbot.kernel.loader import PluginLoader
 from fcatbot.kernel.permissions import (
@@ -42,6 +43,7 @@ from fcatbot.kernel.permissions import (
 )
 from fcatbot.kernel.router import CommandRouter
 from fcatbot.kernel.services import ServiceRegistry
+from fcatbot.kernel.userdata import UserDataStore
 from fcatbot.utils import LogConfig, setup_logging, shutdown_logging
 from fcatbot.webui.server import WebUI
 
@@ -142,7 +144,7 @@ def describe_error(err: BaseException) -> str:
     seen: set[str] = set()
     for exc in _cause_chain(err):
         if isinstance(exc, ModuleNotFoundError) and getattr(exc, "name", None):
-            top = exc.name.split(".", 1)[0] if exc.name else str(type(exc))
+            top = exc.name.split(".", 1)[0]
             hint = (
                 f"缺少模块 {exc.name!r}：若是第三方库，先安装它（python -m pip install {top}）；"
                 f"若是你自己的插件包 / 模块，检查目录名与 import 路径是否一致"
@@ -195,6 +197,19 @@ class FcatbotApp:
         self._permissions = self._build_permissions()
         self._services = ServiceRegistry()
         self._commands = CommandRegistry()
+        # 统一身份 / 用户数据（框架级基础设施）：多平台账号 → 一个 uid，
+        # 用户维度数据挂在 uid 上；账号合并由 AccountLink 插件驱动。
+        data_root = Path(
+            dict(self._app_config.get("plugins") or {}).get("data_dir", "data")
+        )
+        self._identity = IdentityRegistry(data_root / "identity.json")
+        self._userdata = UserDataStore(data_root / "userdata.json")
+        self._services.register(
+            "user.identity", self._identity, provider="__framework__", force=True
+        )
+        self._services.register(
+            "user.data", self._userdata, provider="__framework__", force=True
+        )
         self._transports: dict[str, tuple[TransportSpec, Transport]] = (
             self._build_transports()
         )
@@ -531,6 +546,22 @@ class FcatbotApp:
         log.warning("未知连接件 mode '%s'，已跳过", mode)
         return None
 
+    async def _track_identity(self, event) -> None:
+        """消息事件 → 统一身份登记（低优先级、永不抛出）。"""
+        try:
+            translator = self._services.resolve(f"translator.{event.source}")
+            if translator is None:
+                return
+            subject = translator.permission_subject(event)
+            if not subject:
+                return
+            context = translator.permission_context(event) or {}
+            platform = context.get("platform") or event.source
+            nickname = getattr(event.data, "user_name", "") or ""
+            self._identity.ensure(str(platform), str(subject), nickname=str(nickname))
+        except Exception:
+            log.debug("身份登记失败", exc_info=True)
+
     def _pre_activate(self, plugin, app_config: dict) -> bool:
         plugin._bus = self._bus
         plugin._permissions = self._permissions
@@ -548,6 +579,8 @@ class FcatbotApp:
             self._config_path.parent / "plugins" / f"{plugin.name}.yaml"
         )
         plugin._debug = self._debug
+        plugin._identity = self._identity
+        plugin._userdata = self._userdata
         self._services.register_from_plugin(plugin)
         return True
 
@@ -774,6 +807,12 @@ class FcatbotApp:
             "console.command", self._dispatch_console_command, priority=100
         )
         self._command_token = command_subscription.token
+        # 统一身份被动登记：任何平台的消息事件都经其翻译器解析出主体并建档
+        # （chat.* 事件由 translator.chat 给出 platform；平台原生事件用 event.source）
+        identity_subscription = self._bus.subscribe(
+            "*.message.*", self._track_identity, priority=5
+        )
+        self._identity_token = identity_subscription.token
         self._console = ConsoleApp(
             self._bus,
             self._request_shutdown,
@@ -996,6 +1035,11 @@ class FcatbotApp:
             self._bus.unsubscribe(self._command_token)
             self._command_token = None
 
+        identity_token = getattr(self, "_identity_token", None)
+        if identity_token is not None:
+            self._bus.unsubscribe(identity_token)
+            self._identity_token = None
+
         try:
             self._admin.unregister()
         except Exception:
@@ -1022,6 +1066,13 @@ class FcatbotApp:
             await self._bus.close()
         except Exception:
             log.exception("bus.close failed")
+
+        # 统一身份 / 用户数据落盘（登记是增量的，这里兜底刷盘）
+        try:
+            self._identity.save()
+            self._userdata.save()
+        except Exception:
+            log.exception("identity/userdata save failed")
 
         log.info("Cleanup complete")
 
