@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import sys
 import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +34,7 @@ from fcatbot.kernel.userdata import UserDataStore
 # ---------------------------------------------------------------------
 # 共享 fixture
 # ---------------------------------------------------------------------
+sys.dont_write_bytecode = True
 
 
 @pytest.fixture

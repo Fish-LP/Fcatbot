@@ -28,11 +28,12 @@
 
 from __future__ import annotations
 
+import ast
 import importlib
-import importlib.machinery
 import importlib.util
 import inspect
 import logging
+import re
 import sys
 import threading
 import zipfile
@@ -44,6 +45,7 @@ from fcatbot.kernel.plugins import FcatbotPlugin
 
 log = logging.getLogger("fcatbot.loader")
 
+_ATTR_ERR_RE = re.compile(r"^module '([^']+)' has no attribute ")
 _DEFAULT_LOAD_TIMEOUT = 10.0
 
 
@@ -149,68 +151,80 @@ class PluginLoader:
     def _discover(self) -> DiscoverResult:
         out = DiscoverResult()
         seen: set[str] = set()
-        #: 本轮加载成功的 entry 名（供延后重试判断依赖是否已就绪）
         loaded_names: set[str] = set()
-        #: 本轮确定失败（非「兄弟插件尚未加载」原因）的 entry 名
         failed_names: set[str] = set()
 
-        # 同目录下全部 entry 名（包 / 单文件 / ZIP），用于识别「因加载顺序而
-        # 暂时导入不到的兄弟插件」——见 :meth:`_missing_siblings`。
+        # 收齐所有 entry，同时收集 sibling_names
+        entries: list[tuple[str, Path]] = []
         sibling_names: set[str] = set()
         for directory in self._plugin_dirs:
             if directory.is_dir():
-                for entry in directory.iterdir():
-                    entry_name = self._entry_to_name(entry)
-                    if entry_name is not None:
-                        sibling_names.add(entry_name)
+                for entry in sorted(directory.iterdir()):
+                    n = self._entry_to_name(entry)
+                    if n is not None:
+                        entries.append((n, entry))
+                        sibling_names.add(n)
 
-        # 延后重试队列：``(name, entry, last_error)``。
         deferred: list[tuple[str, Path, PluginLoadError]] = []
 
-        for directory in self._plugin_dirs:
-            if not directory.exists():
-                log.debug("Plugin dir does not exist: %s", directory)
+        # 排序
+        entry_names = {n for n, _ in entries}
+        deps_map = {
+            n: self._scan_sibling_deps(p, entry_names) - {n} for n, p in entries
+        }
+
+        ordered: list[str] = []
+        state: dict[str, int] = {}
+
+        def _visit(n: str) -> None:
+            if state.get(n) == 2:
+                return
+            if state.get(n) == 1:  # 环，按当前顺序直接加入
+                return
+            state[n] = 1
+            for d in deps_map.get(n, ()):
+                if d in entry_names:
+                    _visit(d)
+            state[n] = 2
+            ordered.append(n)
+
+        for n, _ in entries:
+            _visit(n)
+        entries = [(n, dict(entries)[n]) for n in ordered]
+
+        # 第一轮加载
+        for name, entry in entries:
+            if name in seen:
                 continue
-            if not directory.is_dir():
-                log.warning("Plugin dir is not a directory: %s", directory)
+            seen.add(name)
+
+            try:
+                loaded = self._load_classes_by_name(name)
+            except KeyboardInterrupt:
+                raise
+            except PluginLoadError as exc:
+                missing = self._missing_siblings(exc, sibling_names)
+                if missing and not (missing & failed_names):
+                    deferred.append((name, entry, exc))
+                    log.debug(
+                        "Deferring plugin %s: waiting for sibling(s) %s",
+                        name,
+                        ", ".join(sorted(missing)),
+                    )
+                    continue
+                failed_names.add(name)
+                out.errors.append(exc)
+                log.error("Failed to load plugin from %s", entry, exc_info=exc)
+                continue
+            except BaseException as exc:
+                failed_names.add(name)
+                err = PluginLoadError(name, f"{type(exc).__name__}: {exc}")
+                out.errors.append(err)
+                log.error("Failed to load plugin from %s", entry, exc_info=True)
                 continue
 
-            for entry in sorted(directory.iterdir()):
-                name = self._entry_to_name(entry)
-                if name is None or name in seen:
-                    continue
-                # 先占位：若该 name 的全部候选源都失败，则后续目录的同名
-                # entry 重试也一样会失败（_find_sources 已覆盖全部候选），
-                # 因此没有必要再次触发。
-                seen.add(name)
-
-                try:
-                    loaded = self._load_classes_by_name(name)
-                except KeyboardInterrupt:
-                    raise
-                except PluginLoadError as exc:
-                    missing = self._missing_siblings(exc, sibling_names)
-                    if missing and not (missing & failed_names):
-                        deferred.append((name, entry, exc))
-                        log.debug(
-                            "Deferring plugin %s: waiting for sibling(s) %s",
-                            name,
-                            ", ".join(sorted(missing)),
-                        )
-                        continue
-                    failed_names.add(name)
-                    out.errors.append(exc)
-                    log.exception("Failed to load plugin from %s", entry)
-                    continue
-                except BaseException as exc:
-                    # 包括 SystemExit：单个插件不能终止整轮扫描
-                    failed_names.add(name)
-                    err = PluginLoadError(name, f"{type(exc).__name__}: {exc}")
-                    out.errors.append(err)
-                    log.exception("Failed to load plugin from %s", entry)
-                    continue
-
-                self._collect_loaded(name, entry, loaded, out, failed_names)
+            self._collect_loaded(name, entry, loaded, out, failed_names)
+            if name not in failed_names:
                 loaded_names.add(name)
 
         # ---- 延后重试 ----
@@ -221,12 +235,19 @@ class PluginLoader:
             still: list[tuple[str, Path, PluginLoadError]] = []
             for name, entry, last_err in deferred:
                 missing = self._missing_siblings(last_err, sibling_names)
-                if missing & failed_names or not (missing & loaded_names):
-                    # 依赖的兄弟插件确定加载失败 → 本插件也无法加载
+
+                if missing & failed_names:
+                    # 有依赖已确定失败，本插件也不可能成功
                     failed_names.add(name)
                     out.errors.append(last_err)
-                    log.exception("Failed to load plugin from %s", entry)
+                    log.error("Failed to load plugin from %s", entry, exc_info=last_err)
                     continue
+
+                if missing - loaded_names:
+                    # 还有依赖未就绪，继续等
+                    still.append((name, entry, last_err))
+                    continue
+
                 try:
                     loaded = self._load_classes_by_name(name)
                 except KeyboardInterrupt:
@@ -239,18 +260,22 @@ class PluginLoader:
                     out.errors.append(
                         PluginLoadError(name, f"{type(exc).__name__}: {exc}")
                     )
-                    log.exception("Failed to load plugin from %s", entry)
+                    log.error("Failed to load plugin from %s", entry, exc_info=True)
                     continue
+
                 self._collect_loaded(name, entry, loaded, out, failed_names)
-                loaded_names.add(name)
+                if name not in failed_names:
+                    loaded_names.add(name)
                 progress = True
+
             deferred = still
             if not progress:
                 break
+
         for name, entry, err in deferred:
             failed_names.add(name)
             out.errors.append(err)
-            log.exception("Failed to load plugin from %s", entry)
+            log.error("Failed to load plugin from %s", entry, exc_info=err)
 
         return out
 
@@ -289,10 +314,20 @@ class PluginLoader:
         cur: BaseException | None = err
         while cur is not None and id(cur) not in visited:
             visited.add(id(cur))
+
             if isinstance(cur, ModuleNotFoundError) and cur.name:
                 top = cur.name.split(".", 1)[0]
                 if top in sibling_names:
                     missing.add(top)
+            elif isinstance(cur, AttributeError):
+                # 形如: module 'lib' has no attribute 'Tool'
+                # 说明该兄弟插件被部分加载了（模块对象在 sys.modules 里但 exec 未完整）
+                m = _ATTR_ERR_RE.match(str(cur))
+                if m:
+                    top = m.group(1).split(".", 1)[0]
+                    if top in sibling_names:
+                        missing.add(top)
+
             cur = cur.__cause__ or cur.__context__
         return missing
 
@@ -629,3 +664,34 @@ class PluginLoader:
                 pyc.unlink()
             except OSError:
                 pass
+
+    # ---------- 内部: 静态扫描 ----------
+
+    @staticmethod
+    def _scan_sibling_deps(path: Path, sibling_names: set[str]) -> set[str]:
+        """静态扫描插件源码里对兄弟插件的 import，得到依赖集合。"""
+        deps: set[str] = set()
+        if path.is_dir():
+            files = list(path.rglob("*.py"))
+        elif path.suffix == ".py":
+            files = [path]
+        else:
+            return deps
+        for py in files:
+            try:
+                tree = ast.parse(py.read_text(encoding="utf-8"))
+            except (SyntaxError, UnicodeDecodeError, OSError):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        top = a.name.split(".", 1)[0]
+                        if top in sibling_names:
+                            deps.add(top)
+                elif (
+                    isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
+                ):
+                    top = node.module.split(".", 1)[0]
+                    if top in sibling_names:
+                        deps.add(top)
+        return deps
