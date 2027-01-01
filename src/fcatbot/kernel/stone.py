@@ -102,7 +102,7 @@ class _DynamicBase(BaseModel):
     def __getattr__(self, name: str) -> Any:
         # 先让 Pydantic 处理私有属性
         try:
-            return BaseModel.__getattr__(self, name)
+            return super().__getattr__(name)  # type: ignore[attr-defined]
         except AttributeError:
             pass
 

@@ -3,7 +3,7 @@ import inspect
 import typing
 from abc import ABC, ABCMeta, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Awaitable, Dict, Generic, Optional, TypeVar
+from typing import Any, Awaitable, Dict, Generic, Optional, TypeVar, cast
 
 T = TypeVar("T")
 
@@ -56,7 +56,7 @@ class ApiMeta(ABCMeta):
 
                 raw = attr_value
                 if isinstance(attr_value, (staticmethod, classmethod)):
-                    raw = attr_value.__func__
+                    continue  # 静态/类方法不参与自动包装
                 if not inspect.isfunction(raw):
                     continue
 
@@ -71,13 +71,7 @@ class ApiMeta(ABCMeta):
                     wrapper.__annotations__["return"] = Awaitable[invoke_return]
                     functools.update_wrapper(wrapper, raw)
                     setattr(wrapper, "__api_wrapped__", True)
-
-                    if isinstance(attr_value, staticmethod):
-                        setattr(cls, attr_name, staticmethod(wrapper))
-                    elif isinstance(attr_value, classmethod):
-                        setattr(cls, attr_name, classmethod(wrapper))  # type: ignore[arg-type]
-                    else:
-                        setattr(cls, attr_name, wrapper)
+                    setattr(cls, attr_name, wrapper)
 
                     processed.add(attr_name)
 
@@ -103,52 +97,24 @@ class ApiMeta(ABCMeta):
             return wrapper
 
 
-if TYPE_CHECKING:
-    # 静态分析：元类就是普通 ABCMeta，不做任何动态事情
-    class APIClient(ABC, Generic[T], metaclass=ApiMeta):
-        @abstractmethod
-        async def invoke(self, request: ApiRequest) -> T:
-            pass
+class APIClient(ABC, Generic[T], metaclass=ApiMeta):
+    @abstractmethod
+    async def invoke(self, request: ApiRequest) -> T:
+        pass
 
-        async def call(
-            self,
-            activity: str,
-            data: Optional[Dict[str, Any]] = None,
-            headers: Optional[Dict[str, str]] = None,
-        ) -> T: ...
+    async def call(
+        self,
+        activity: str,
+        data: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> T:
+        return await self.invoke(ApiRequest(activity, data or {}, headers))
 
-else:
-
-    class APIClient(ABC, Generic[T], metaclass=ApiMeta):
-        @abstractmethod
-        async def invoke(self, request: ApiRequest) -> T:
-            pass
-
-        async def call(
-            self,
-            activity: str,
-            data: Optional[Dict[str, Any]] = None,
-            headers: Optional[Dict[str, str]] = None,
-        ) -> T:
-            return await self.invoke(ApiRequest(activity, data or {}, headers))
-
-        async def _dispatch_result(self, result: Any) -> T:
-            if isinstance(result, ApiRequest):
-                return await self.invoke(result)
-            elif isinstance(result, str):
-                return await self.invoke(ApiRequest(result))
-            elif isinstance(result, tuple) and 1 <= len(result) <= 3:
-                return await self.invoke(ApiRequest(*result))
-            else:
-                return result  # type: ignore[return-value]
-
-            # def __getattr__(self, name: str) -> Any:
-            #     if name.startswith("_"):
-            #         raise AttributeError(
-            #             f"{self.__class__.__name__!r} object has no attribute {name!r}"
-            #         )
-
-            #     async def method(**kwargs) -> T:
-            #         return await self.invoke(ApiRequest(name, kwargs))
-
-            # return types.MethodType(method, self)
+    async def _dispatch_result(self, result: Any) -> T:
+        if isinstance(result, ApiRequest):
+            return await self.invoke(result)
+        if isinstance(result, str):
+            return await self.invoke(ApiRequest(result))
+        if isinstance(result, tuple) and 1 <= len(result) <= 3:
+            return await self.invoke(ApiRequest(*result))
+        return cast(T, result)

@@ -350,8 +350,9 @@ class PluginManager:
         """
         names = [n for n, e in self._entries.items() if e.cls is not None]
         graph = {
-            n: [d for d in dependencies_of(self._entries[n].cls) if d in self._entries]
-            for n in names
+            n: [d for d in dependencies_of(cls) if d in self._entries]
+            for n, e in self._entries.items()
+            if (cls := e.cls) is not None
         }
 
         order: list[str] = []
@@ -464,6 +465,8 @@ class PluginManager:
             if entry is None or name in self._running:
                 continue
             if not entry.enabled_in_config:
+                continue
+            if entry.cls is None:
                 continue
             blocked = [d for d in dependencies_of(entry.cls) if d in failed]
             if blocked:

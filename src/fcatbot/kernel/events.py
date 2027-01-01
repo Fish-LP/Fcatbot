@@ -77,7 +77,7 @@ class Event[T]:
         ``source`` 约定填发布它的插件 ID。
         """
         if name is not None:
-            self.name = name
+            self.name = name  # type: ignore
         self.data = data
         self.source = source
         if metadata is not None:

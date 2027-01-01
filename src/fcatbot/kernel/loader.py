@@ -40,6 +40,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
+from typing import Callable, TypeIs, TypeVar
 
 from fcatbot.kernel.plugins import FcatbotPlugin
 
@@ -47,6 +48,7 @@ log = logging.getLogger("fcatbot.loader")
 
 _ATTR_ERR_RE = re.compile(r"^module '([^']+)' has no attribute ")
 _DEFAULT_LOAD_TIMEOUT = 10.0
+T = TypeVar("T")
 
 
 class PluginLoadError(Exception):
@@ -535,20 +537,21 @@ class PluginLoader:
         finally:
             self._zip_lock.release()
 
-    def _exec_with_timeout(self, name: str, fn):
+    def _exec_with_timeout(self, name: str, fn: Callable[[], T]) -> T:
         """在 daemon 线程中执行 fn，超时抛 PluginLoadError。
 
         注意：超时后后台线程仍可能继续运行（Python 无法强杀线程），
         因此超时后调用方应清理 sys.modules / sys.path 中的残留。
         这样至少保证主流程不会被卡死。
         """
-        box: dict[str, object] = {}
+        result_box: list[T] = []
+        error_box: list[BaseException] = []
 
         def _runner() -> None:
             try:
-                box["result"] = fn()
+                result_box.append(fn())
             except BaseException as exc:  # 包括 SystemExit
-                box["error"] = exc
+                error_box.append(exc)
 
         t = threading.Thread(target=_runner, daemon=True, name=f"plugin-load-{name}")
         t.start()
@@ -558,17 +561,22 @@ class PluginLoader:
             self._clean_module_cache(name)
             raise PluginLoadError(name, f"load timed out after {self._load_timeout}s")
 
-        if "error" in box:
-            err = box["error"]
-            if isinstance(err, BaseException):
-                raise err
-            raise PluginLoadError(name, f"load failed: {err!r}")
-        return box.get("result")
+        if error_box:
+            err = error_box[0]
+            if isinstance(err, (SystemExit, KeyboardInterrupt)):
+                raise PluginLoadError(
+                    name, f"plugin raised {type(err).__name__}: {err!r}"
+                ) from err
+            raise err
+
+        return result_box[0]
 
     # ---------- 内部: 类提取 ----------
 
     @staticmethod
-    def _is_plugin_class(obj: object, *, allow_base: bool = False) -> bool:
+    def _is_plugin_class(
+        obj: object, *, allow_base: bool = False
+    ) -> TypeIs[type[FcatbotPlugin]]:
         return (
             isinstance(obj, type)
             and issubclass(obj, FcatbotPlugin)
