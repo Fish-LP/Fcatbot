@@ -1027,7 +1027,7 @@ class LuckPermsCommands:
                     "<节点> [true|false] [时长] [key=value ...]"
                 )
             node = a.require("权限节点")
-            value = a.take_bool(default=True)
+            value = bool(a.take_bool(default=True))
             try:
                 duration = a.take_duration(
                     required=(action == "settemp"),

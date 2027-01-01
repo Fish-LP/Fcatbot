@@ -1,12 +1,3 @@
-# -------------------------
-# @Author       : Fish-LP fish.zh@outlook.com
-# @Date         : 2025-02-12 13:41:02
-# @LastEditors  : Fish-LP fish.zh@outlook.com
-# @LastEditTime : 2025-06-22 21:51:42
-# @Description  : 日志格式化 (Modernized + PascalCase)
-# @Copyright (c) 2025 by Fish-LP, MIT 使用许可协议
-# -------------------------
-
 from __future__ import annotations
 
 import json
@@ -14,6 +5,7 @@ import logging
 import logging.handlers
 import os
 import re
+import threading
 import time
 import warnings
 from contextvars import ContextVar
@@ -24,6 +16,23 @@ from typing import Any, Dict, List, Optional, Union
 
 from fcatbot.utils.color import Color
 
+__all__ = [
+    "LogConfig",
+    "RequestId",
+    "TraceId",
+    "MANAGED_FLAG",
+    "set_request_id",
+    "set_trace_id",
+    "reset_request_id",
+    "reset_trace_id",
+    "setup_logging",
+    "shutdown_logging",
+    "get_logger",
+    "ContextFilter",
+    "DynamicFormatter",
+    "JsonFormatter",
+]
+
 __author__ = "Fish-LP <Fish.zh@outlook.com>"
 __version__ = "3.1.0"
 
@@ -31,9 +40,7 @@ __version__ = "3.1.0"
 RequestId: ContextVar[Optional[str]] = ContextVar("request_id", default=None)
 TraceId: ContextVar[Optional[str]] = ContextVar("trace_id", default=None)
 
-# handler 的"本模块管理"标记，用于安全替换/清理。
-# 公开别名 MANAGED_FLAG 供其它模块（如 frontend.console）给自建 handler 打标，
-# 保证 setup_logging / shutdown_logging 能一起清理。
+# handler 的"本模块管理"标记
 _MANAGED_FLAG = "_fcatbot_managed"
 MANAGED_FLAG = _MANAGED_FLAG
 
@@ -42,8 +49,16 @@ def set_request_id(rid: str) -> None:
     RequestId.set(rid)
 
 
+def reset_request_id() -> None:
+    RequestId.set(None)
+
+
 def set_trace_id(tid: str) -> None:
     TraceId.set(tid)
+
+
+def reset_trace_id() -> None:
+    TraceId.set(None)
 
 
 @dataclass
@@ -55,7 +70,6 @@ class LogConfig:
     backup_count: int = 7
     use_color: bool = True
     use_json: bool = False
-    # 默认本地时间，避免 datefmt 与 rollover 时区不一致的困扰
     utc: bool = False
     redirect_rules: Dict[str, str] = field(default_factory=dict)
     queue_size: int = 1000
@@ -99,6 +113,7 @@ class LogConfig:
             log_dir=os.getenv("LOG_FILE_PATH", "./logs"),
             file_name=os.getenv("LOG_FILE_NAME", "bot.log"),
             backup_count=backup_count,
+            use_color=os.getenv("LOG_COLOR", "true").lower() == "true",
             use_json=os.getenv("LOG_JSON_FORMAT", "false").lower() == "true",
             utc=os.getenv("LOG_UTC", "false").lower() == "true",
             redirect_rules=redirect_rules,
@@ -115,27 +130,29 @@ class _AnsiStripper:
 
 
 class _NoColor:
-    """无颜色占位: 任何属性访问都返回空串，避免反射式构造的脆弱性。"""
+    """无颜色占位: 任何属性访问都返回空串。"""
 
     def __getattr__(self, _name: str) -> str:
         return ""
 
 
 class ContextFilter(logging.Filter):
+    """注入 request_id / trace_id；不覆盖用户通过 extra 显式设置的值。"""
+
     def filter(self, record: logging.LogRecord) -> bool:
-        record.request_id = RequestId.get() or ""
-        record.trace_id = TraceId.get() or ""
+        if not hasattr(record, "request_id"):
+            record.request_id = RequestId.get() or ""
+        if not hasattr(record, "trace_id"):
+            record.trace_id = TraceId.get() or ""
         return True
 
 
 class DynamicFormatter(logging.Formatter):
-    LevelColors = {
-        "DEBUG": Color.Cyan,
-        "INFO": Color.Green,
-        "WARNING": Color.Yellow,
-        "ERROR": Color.Red,
-        "CRITICAL": Color.Magenta + Color.Bold,
-    }
+    """按 level 选择 fmt 的格式化器。
+
+    颜色在 ``__init__`` 时锁定为快照；之后调用 ``Color.enable()/disable()``
+    不会影响已创建的实例。若需切换颜色，请在 ``setup_logging`` 之前完成。
+    """
 
     def __init__(
         self,
@@ -151,15 +168,30 @@ class DynamicFormatter(logging.Formatter):
             level: logging.Formatter(fmt, datefmt=datefmt)
             for level, fmt in fmt_dict.items()
         }
-        self._default = next(iter(self._formatters.values()))
+        self._default = next(iter(self._formatters.values()), logging.Formatter())
+
+        if use_color:
+            self._level_colors: Dict[str, str] = {
+                "DEBUG": Color.Cyan,
+                "INFO": Color.Green,
+                "WARNING": Color.Yellow,
+                "ERROR": Color.Red,
+                "CRITICAL": Color.Magenta + Color.Bold,
+            }
+            self._reset = Color.Reset
+            self._magenta = Color.Magenta
+        else:
+            self._level_colors = {}
+            self._reset = ""
+            self._magenta = ""
 
     def format(self, record: logging.LogRecord) -> str:
-        # 在副本上注入 extras，避免污染原始 record（多 handler / 未来异步场景更安全）
+        # 在副本上注入 extras，避免污染原始 record
         rec = logging.makeLogRecord(record.__dict__)
         if self.use_color:
-            color = self.LevelColors.get(record.levelname, "")
-            rec.colored_levelname = f"{color}{record.levelname:8}{Color.Reset}"
-            rec.colored_name = f"{Color.Magenta}{record.name}{Color.Reset}"
+            color = self._level_colors.get(record.levelname, "")
+            rec.colored_levelname = f"{color}{record.levelname:8}{self._reset}"
+            rec.colored_name = f"{self._magenta}{record.name}{self._reset}"
         else:
             rec.colored_levelname = record.levelname
             rec.colored_name = record.name
@@ -227,7 +259,7 @@ class JsonFormatter(logging.Formatter):
         }
         for key in self.extra_fields:
             value = getattr(record, key, None)
-            if value:
+            if value is not None:
                 log_obj[key] = value
 
         for key, value in record.__dict__.items():
@@ -238,6 +270,11 @@ class JsonFormatter(logging.Formatter):
             ):
                 log_obj[key] = value
 
+        if record.exc_info:
+            log_obj["exc_info"] = self.formatException(record.exc_info)
+        if record.stack_info:
+            log_obj["stack_info"] = self.formatStack(record.stack_info)
+
         return json.dumps(log_obj, ensure_ascii=False, default=str)
 
 
@@ -247,7 +284,7 @@ def _make_formats(use_color: bool) -> Dict[str, Dict[str, str]]:
     return {
         "console": {
             "DEBUG": (
-                f"{c.Cyan}[%(asctime)s.%(msecs)s]{c.Reset} "
+                f"{c.Cyan}[%(asctime)s.%(msecs)03d]{c.Reset} "
                 f"{c.Blue}%(colored_levelname)-8s{c.Reset} "
                 f"{c.Gray}[%(threadName)s|%(processName)s]{c.Reset} "
                 f"{c.Magenta}%(colored_name)s{c.Reset} "
@@ -294,6 +331,7 @@ def _make_formats(use_color: bool) -> Dict[str, Dict[str, str]]:
 # ---------- handler 管理工具 ----------
 _listener: Optional[QueueListener] = None
 _redirect_logger_names: set[str] = set()
+_setup_lock = threading.Lock()
 
 
 def _mark(h: logging.Handler) -> logging.Handler:
@@ -335,76 +373,60 @@ def _make_file_formatter(
 def setup_logging(config: Optional[LogConfig] = None) -> Optional[QueueListener]:
     global _listener
 
-    if config is None:
-        config = LogConfig.from_env()
+    with _setup_lock:
+        if config is None:
+            config = LogConfig.from_env()
 
-    os.makedirs(config.log_dir, exist_ok=True)
-    formats = _make_formats(use_color=config.use_color and Color._ColorEnabled)
+        os.makedirs(config.log_dir, exist_ok=True)
+        color_enabled = config.use_color and Color._ColorEnabled
+        formats = _make_formats(use_color=color_enabled)
 
-    root = logging.getLogger()
-    root.setLevel(logging.DEBUG)
+        root = logging.getLogger()
+        root.setLevel(logging.DEBUG)
 
-    # 1) 停旧 listener，并关闭它持有的 file handler（避免句柄泄漏）
-    if _listener is not None:
-        _listener.stop()
-        for h in getattr(
-            _listener, "handlers", ()
-        ):  # QueueListener.handlers 是公开属性
-            try:
-                h.close()
-            except Exception:
-                pass
-        _listener = None
+        # 1) 先移除 root 上的 managed handlers（阻止新日志进入旧 queue）
+        _remove_managed_handlers(root)
 
-    # 2) 清理 root 上本模块管理过的 handler（含 queue handler），保留外部注入的
-    _remove_managed_handlers(root)
+        # 2) 停止旧 listener（消费完 queue 中剩余项），并关闭它持有的 handler
+        if _listener is not None:
+            _listener.stop()
+            for h in getattr(_listener, "handlers", ()):
+                try:
+                    h.close()
+                except Exception:
+                    pass
+            _listener = None
 
-    # 3) 清理上一次的重定向 logger
-    for name in _redirect_logger_names:
-        _remove_managed_handlers(logging.getLogger(name))
-    _redirect_logger_names.clear()
+        # 3) 清理上一次的重定向 logger（恢复 propagate，避免静默）
+        for name in _redirect_logger_names:
+            logger = logging.getLogger(name)
+            _remove_managed_handlers(logger)
+            logger.propagate = True
+        _redirect_logger_names.clear()
 
-    # converter: 让日期输出与 rollover 时区保持一致
-    converter = time.gmtime if config.utc else time.localtime
+        converter = time.gmtime if config.utc else time.localtime
 
-    # 4) 控制台
-    console_fmt = DynamicFormatter(
-        fmt_dict=formats["console"],
-        datefmt="%H:%M:%S",
-        use_color=config.use_color,
-    )
-    console_fmt.converter = converter
-
-    console_handler = _mark(logging.StreamHandler())
-    console_handler.setLevel(config.console_level)
-    console_handler.setFormatter(console_fmt)
-    console_handler.addFilter(ContextFilter())
-
-    # 5) 主文件
-    root_file_path = os.path.join(config.log_dir, config.file_name)
-    file_formatter = _make_file_formatter(config, formats)
-    file_formatter.converter = converter
-
-    file_handler = _mark(
-        TimedRotatingFileHandler(
-            filename=root_file_path,
-            when="midnight",
-            interval=1,
-            backupCount=config.backup_count,
-            encoding="utf-8",
-            utc=config.utc,
+        # 4) 控制台
+        console_fmt = DynamicFormatter(
+            fmt_dict=formats["console"],
+            datefmt="%H:%M:%S",
+            use_color=color_enabled,
         )
-    )
-    file_handler.setLevel(config.file_level)
-    file_handler.setFormatter(file_formatter)
-    file_handler.addFilter(ContextFilter())
+        console_fmt.converter = converter
 
-    # 6) 重定向 logger（直接挂子 logger，不进队列，与原行为一致）
-    for logger_name, filename in config.redirect_rules.items():
-        redirect_path = os.path.join(config.log_dir, filename)
-        redirect_handler = _mark(
+        console_handler = _mark(logging.StreamHandler())
+        console_handler.setLevel(config.console_level)
+        console_handler.setFormatter(console_fmt)
+        console_handler.addFilter(ContextFilter())
+
+        # 5) 主文件
+        root_file_path = os.path.join(config.log_dir, config.file_name)
+        file_formatter = _make_file_formatter(config, formats)
+        file_formatter.converter = converter
+
+        file_handler = _mark(
             TimedRotatingFileHandler(
-                filename=redirect_path,
+                filename=root_file_path,
                 when="midnight",
                 interval=1,
                 backupCount=config.backup_count,
@@ -412,77 +434,113 @@ def setup_logging(config: Optional[LogConfig] = None) -> Optional[QueueListener]
                 utc=config.utc,
             )
         )
-        redirect_handler.setLevel(config.file_level)
-        redirect_handler.setFormatter(file_formatter)
-        redirect_handler.addFilter(ContextFilter())
+        file_handler.setLevel(config.file_level)
+        file_handler.setFormatter(file_formatter)
+        file_handler.addFilter(ContextFilter())
 
-        logger = logging.getLogger(logger_name)
-        logger.setLevel(config.file_level)
-        _remove_managed_handlers(logger)  # 只清本模块的，保留外部
-        logger.addHandler(redirect_handler)
-        logger.propagate = False
-        _redirect_logger_names.add(logger_name)
+        # 6) 重定向 logger
+        for logger_name, filename in config.redirect_rules.items():
+            redirect_path = os.path.join(config.log_dir, filename)
+            redirect_handler = _mark(
+                TimedRotatingFileHandler(
+                    filename=redirect_path,
+                    when="midnight",
+                    interval=1,
+                    backupCount=config.backup_count,
+                    encoding="utf-8",
+                    utc=config.utc,
+                )
+            )
+            redirect_handler.setLevel(config.file_level)
+            redirect_handler.setFormatter(file_formatter)
+            redirect_handler.addFilter(ContextFilter())
 
-    # 7) 挂到 root
-    if config.queue_size > 0:
-        from logging.handlers import QueueHandler
+            logger = logging.getLogger(logger_name)
+            logger.setLevel(config.file_level)
+            _remove_managed_handlers(logger)
+            logger.addHandler(redirect_handler)
+            logger.propagate = False
+            _redirect_logger_names.add(logger_name)
 
-        log_queue: Queue = Queue(maxsize=config.queue_size)
-        queue_handler = _mark(QueueHandler(log_queue))
-        queue_handler.addFilter(ContextFilter())
+        # 7) 挂到 root
+        if config.queue_size > 0:
+            from logging.handlers import QueueHandler
 
-        # 控制台同步输出（供 patch_stdout 等捕获），文件走队列
+            log_queue: Queue = Queue(maxsize=config.queue_size)
+            queue_handler = _mark(QueueHandler(log_queue))
+            queue_handler.addFilter(ContextFilter())
+
+            root.addHandler(console_handler)
+            root.addHandler(queue_handler)
+
+            listener = QueueListener(
+                log_queue, file_handler, respect_handler_level=True
+            )
+            listener.start()
+            _listener = listener
+            return listener
+
         root.addHandler(console_handler)
-        root.addHandler(queue_handler)
+        root.addHandler(file_handler)
+        return None
 
-        listener = QueueListener(log_queue, file_handler, respect_handler_level=True)
-        listener.start()
-        _listener = listener
-        return listener
 
-    root.addHandler(console_handler)
-    root.addHandler(file_handler)
-    return None
+class _MergingLoggerAdapter(logging.LoggerAdapter):
+    """合并 extra 而不是覆盖，兼容 Python 3.13 之前的 LoggerAdapter。"""
+
+    def process(self, msg, kwargs):
+        base = self.extra or {}
+        extra = kwargs.get("extra")
+        if extra:
+            kwargs["extra"] = {**base, **extra}
+        else:
+            kwargs["extra"] = base
+        return msg, kwargs
 
 
 def get_logger(
     name: str, extra: Optional[Dict[str, Any]] = None
 ) -> logging.LoggerAdapter:
     logger = logging.getLogger(name)
-    # 拷贝一份，避免调用方后续修改污染
-    return logging.LoggerAdapter(logger, dict(extra) if extra else {})
+    return _MergingLoggerAdapter(logger, dict(extra) if extra else {})
 
 
 def shutdown_logging() -> None:
     """停止 QueueListener 并关闭所有由本模块管理的 handler。
-    应在程序退出前（如 app.main() 的 finally 中）调用。
+
+    不调用 logging.shutdown()，避免关闭外部注入的 handler。
+    如需关闭所有 handler，请自行调用 logging.shutdown()。
     """
     global _listener
-    if _listener is not None:
-        try:
-            _listener.stop()
-        except Exception:
-            # 兜底：队列满时 put_nowait 会抛 queue.Full，直接 join 线程
-            try:
-                _listener._thread.join(timeout=5)
-            except Exception:
-                pass
-        # 关闭 listener 持有的文件 handler，释放文件句柄
-        for h in getattr(_listener, "handlers", ()):
-            try:
-                h.close()
-            except Exception:
-                pass
-        _listener = None
+    with _setup_lock:
+        # 1) 先移除 managed handlers，阻止新日志进入 queue
+        root = logging.getLogger()
+        _remove_managed_handlers(root)
 
-    # 清理 root 及重定向 logger 上本模块挂载的 handler
-    root = logging.getLogger()
-    _remove_managed_handlers(root)
-    for name in _redirect_logger_names:
-        _remove_managed_handlers(logging.getLogger(name))
-    _redirect_logger_names.clear()
+        # 2) 停止 listener，消费完剩余项后关闭其 handler
+        if _listener is not None:
+            try:
+                _listener.stop()
+            except Exception:
+                thread = getattr(_listener, "_thread", None)
+                if thread is not None:
+                    try:
+                        thread.join(timeout=5)
+                    except Exception:
+                        pass
+            for h in getattr(_listener, "handlers", ()):
+                try:
+                    h.close()
+                except Exception:
+                    pass
+            _listener = None
 
-    logging.shutdown()
+        # 3) 清理重定向 logger
+        for name in _redirect_logger_names:
+            logger = logging.getLogger(name)
+            _remove_managed_handlers(logger)
+            logger.propagate = True
+        _redirect_logger_names.clear()
 
 
 # ---------- 示例 ----------
@@ -501,5 +559,10 @@ if __name__ == "__main__":
     log.error("错误信息")
     log.critical("严重错误")
 
-    if listener:
-        listener.stop()
+    # 测试异常输出
+    try:
+        _ = 1 / 0
+    except ZeroDivisionError:
+        log.error("除零错误", exc_info=True)
+
+    shutdown_logging()
