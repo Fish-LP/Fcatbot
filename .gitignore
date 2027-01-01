@@ -239,3 +239,4 @@ tests/test_history_webui.py
 tests/test_sydney_plugin.py
 plugins_bak_3.2.1/
 /tools/
+REVIEW.md

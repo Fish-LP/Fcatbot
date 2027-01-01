@@ -1,7 +1,5 @@
 """内核事件系统: 事件基类族、事件总线（EventBus）与事件通道（EventChannel）。
 
-设计依据: ``docs/architecture.md`` §3.1/§3.2；ADR-0002 / ADR-0004 / ADR-0005。
-
 核心契约
 --------
 1. **双轨订阅**: 按事件类订阅（``isinstance`` 继承匹配，推荐）或按事件名订阅
@@ -11,15 +9,15 @@
 3. **发布语义**: ``await publish(event)`` 等待事件分发完成后返回**事件本身**
    （可读取监听器修改后的属性）；``publish_nowait(event)`` 仅入队立即返回；
    处理器内的嵌套发布自动**内联展开**，避免单 worker 等待自身死锁。
-4. **EventChannel**: 不可变、链式的订阅视图；``parent_scope(scope)`` 绑定生命周期。
-5. **兼容旧形态**: ``Event(name=..., data=..., source=..., metadata=...)`` 通用事件
-   与 ``bus.subscribe(spec, handler, ...)`` 旧调用保持有效（M1 验收标准）。
+4. **处理器同步或异步均可**：统一经 :func:`~fcatbot.kernel.hooks.invoke` 分发。
+5. **EventChannel**: 不可变、链式的订阅视图；``parent_scope(scope)`` 绑定生命周期。
 
 scope 协议（结构化鸭子类型）
 ---------------------------
 ``EventChannel.parent_scope(scope)`` 要求 ``scope`` 提供
-``register_subscription(sub: Subscription) -> None`` 方法；``PluginScope``
-将在 M3 实现该协议，用于「作用域关闭 ⇒ 订阅自动取消」。
+``register_subscription(subscription: Subscription) -> None`` 方法；任何想在
+"作用域关闭 ⇒ 订阅自动取消"里受益的对象都可以实现它。插件通常不需要直接用它——
+``@on_event`` 与 ``FcatbotPlugin.subscribe`` 已经把订阅登记进了插件作用域。
 """
 
 from __future__ import annotations
@@ -27,14 +25,15 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import fnmatch
-import inspect
 import logging
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, Callable, ClassVar
+
+from fcatbot.kernel.hooks import invoke
 
 if TYPE_CHECKING:
     from fcatbot.kernel.entities import Bot
@@ -72,9 +71,10 @@ class Event[T]:
         source: str = "",
         metadata: Mapping[str, Any] | None = None,
     ) -> None:
-        """通用事件构造（旧 API 兼容）。
+        """通用事件构造。
 
         强类型事件子类（dataclass）有自己的构造签名，不走这里。
+        ``source`` 约定填发布它的插件 ID。
         """
         if name is not None:
             self.name = name
@@ -117,7 +117,6 @@ class RawEvent(Event):
 
 # ---------------------------------------------------------------------------
 # 平台事件基类: 内核提供形状，适配器插件继承并具体化（ADR-0003）。
-# 字段引用（Bot / MessageChain）随 M2/M4 落地收紧，当前保持最小骨架。
 # ---------------------------------------------------------------------------
 
 
@@ -130,11 +129,7 @@ class BotEvent(Event):
 
 @dataclass
 class MessageEvent(BotEvent):
-    """消息事件基类。
-
-    ``message`` / ``sender`` 字段将在 M2（消息模型）落地后补齐；
-    在此之前适配器可以直接继承本类并自行声明所需字段。
-    """
+    """消息事件基类。适配器直接继承本类并自行声明所需字段。"""
 
 
 @dataclass
@@ -156,14 +151,14 @@ class LifecycleEvent(BotEvent):
     """
 
 
-EventHandler = Callable[[Event], "None | Awaitable[None]"]
-"""事件处理器: 接收事件对象，返回值可为 None 或可等待对象。"""
+EventHandler = Callable[[Event], Any]
+"""事件处理器: 接收事件对象；同步或异步均可。"""
 
 ExceptionHandler = Callable[[BaseException], Any]
-"""订阅级异常处理器（``EventChannel.exception_handler`` 传入）。"""
+"""订阅级异常处理器（``EventChannel.exception_handler`` 传入）；同步或异步均可。"""
 
 ScopeLike = Any
-"""scope 协议对象: 需提供 ``register_subscription(subscription)``（M3 PluginScope）。"""
+"""scope 协议对象: 需提供 ``register_subscription(subscription)``。"""
 
 
 class Subscription:
@@ -597,9 +592,7 @@ class EventBus:
     @staticmethod
     async def _invoke(sub: Subscription, event: Event) -> None:
         try:
-            result = sub.handler(event)
-            if inspect.isawaitable(result):
-                await result
+            await invoke(sub.handler, event)
         except Exception as exc:
             handler = sub.exception_handler
             if handler is None:
@@ -608,9 +601,7 @@ class EventBus:
                 )
                 return
             try:
-                result = handler(exc)
-                if inspect.isawaitable(result):
-                    await result
+                await invoke(handler, exc)
             except Exception:
                 log.exception("事件订阅的异常处理器执行失败: %r", sub)
 

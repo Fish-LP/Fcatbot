@@ -10,7 +10,9 @@
   专门插件（AccountLink）提供的功能，它调用这里的 :meth:`merge` /
   :meth:`bind_account` 完成实际工作；
 - 挂载在 uid 上的数据见 :mod:`fcatbot.kernel.userdata`（合并时由各插件注册的
-  合并方案决定自己那部分数据怎么并）。
+  合并方案决定自己那部分数据怎么并）；
+- **uid 也是权限主体**：``FcatbotPlugin.has_permission_for`` 把事件里的
+  ``(platform, account_id)`` 归到 uid 再查权限，因此合并后的账号共享权限。
 
 持久化：``<data_dir>/identity.json``（原子写；``bind()`` 之前只驻内存）。
 """
@@ -24,6 +26,8 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+
+from fcatbot.kernel.ids import account_key
 
 log = logging.getLogger("fcatbot.identity")
 
@@ -94,7 +98,7 @@ class IdentityRegistry:
 
     @staticmethod
     def key(platform: str, account_id: str) -> str:
-        return f"{platform}:{account_id}"
+        return account_key(platform, account_id)
 
     def resolve(self, platform: str, account_id: str) -> Optional[str]:
         """``(platform, id)`` → uid；未登记返回 ``None``。"""
@@ -135,6 +139,18 @@ class IdentityRegistry:
         if user is None:
             return []
         return [(b["platform"], b["id"]) for b in user.get("bindings") or []]
+
+    def account_of(self, uid: str) -> tuple[str, str] | None:
+        """uid 最近一次活跃的 ``(platform, account_id)``；不存在返回 ``None``。"""
+        user = self._users.get(uid)
+        if user is None:
+            return None
+        platform = user.get("last_platform") or ""
+        for b in user.get("bindings") or []:
+            if b["platform"] == platform:
+                return platform, b["id"]
+        bindings = user.get("bindings") or []
+        return (bindings[0]["platform"], bindings[0]["id"]) if bindings else None
 
     def __len__(self) -> int:
         return len(self._users)
@@ -288,18 +304,55 @@ class IdentityRegistry:
         return True
 
 
+def resolve_subject(
+    event: Any,
+    services: Any,
+    identity: IdentityRegistry,
+    *,
+    log_missing_translator: logging.Logger | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """平台事件 → ``(统一 uid, 权限上下文)``；无法判定主体时返回 ``None``。
+
+    这是事件、身份、权限三者的汇合点：
+
+    1. 按事件来源查找适配器注册的翻译器（服务名 ``translator.<event.source>``）；
+    2. 翻译器给出平台账号 ``(platform, account_id)`` 与上下文；
+    3. 账号归到统一 uid（首次见到即建档）。
+
+    返回的上下文里一定带有 ``platform`` 与 ``account_id``，需要按平台区分时可用。
+    """
+    translator = services.resolve(f"translator.{event.source}")
+    if translator is None:
+        if log_missing_translator is not None:
+            log_missing_translator.warning(
+                "事件来源 %r 未注册权限翻译器（期望服务 %r）；本次检查拒绝",
+                event.source,
+                f"translator.{event.source}",
+            )
+        return None
+    account_id = translator.permission_subject(event)
+    if not account_id:
+        return None
+    context = dict(translator.permission_context(event))
+    platform = str(context.get("platform") or event.source)
+    uid = identity.ensure(platform, str(account_id))
+    context.setdefault("platform", platform)
+    context.setdefault("account_id", str(account_id))
+    return uid, context
+
+
 # ======================================================================
-# 插件侧只读视图
+# 插件侧视图
 # ======================================================================
 
 
 class IdentityView:
-    """插件侧只读身份视图：不含合并 / 解绑原语。
+    """插件侧身份视图：可以查询与登记，但不能合并 / 解绑。
 
-    通过 ``FcatbotPlugin.identity`` 拿到。插件可以用它查 uid / 档案，
-    但 **不能** 调 ``ensure`` / ``bind_account`` / ``merge`` / ``unbind`` /
-    ``set_name`` —— 这些只通过 ``identity`` 服务暴露给 AccountLink 等
-    显式声明依赖的管理插件。
+    通过 ``FcatbotPlugin.identity`` 拿到。``ensure`` 是幂等的"见到即建档"，
+    任何看到新账号的插件都可以调用；``bind_account`` / ``merge`` / ``unbind`` /
+    ``set_name`` 不在这里——它们只通过 ``user.identity`` 服务暴露给 AccountLink
+    这类显式声明依赖的管理插件。
     """
 
     __slots__ = ("_registry",)
@@ -308,10 +361,20 @@ class IdentityView:
         self._registry = registry
 
     def resolve(self, platform: str, account_id: str) -> Optional[str]:
+        """``(platform, id)`` → uid；未登记返回 ``None``（不建档）。"""
         return self._registry.resolve(platform, account_id)
 
+    def ensure(self, platform: str, account_id: Any, *, nickname: str = "") -> str:
+        """``(platform, id)`` → uid；未登记时建档并刷新最近活跃信息。"""
+        return self._registry.ensure(platform, str(account_id), nickname=nickname)
+
     def find(self, query: str) -> Optional[str]:
+        """按 uid 或 ``platform:id`` 找用户。"""
         return self._registry.find(query)
+
+    def account_of(self, uid: str) -> tuple[str, str] | None:
+        """uid 最近活跃的 ``(platform, account_id)``。"""
+        return self._registry.account_of(uid)
 
     def profile(self, uid: str) -> Optional[dict[str, Any]]:
         return self._registry.profile(uid)

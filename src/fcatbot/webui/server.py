@@ -37,7 +37,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
-import inspect
 import json
 import logging
 import re
@@ -50,6 +49,7 @@ from typing import Any
 import yaml
 from aiohttp import WSMsgType, web
 
+from fcatbot.kernel.hooks import invoke
 from fcatbot.webui.contract import WebUIPages
 
 if sys.platform == "win32":
@@ -70,53 +70,6 @@ _PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 # 登录限速: 每 IP 在滑动窗口内最多失败多少次
 _LOGIN_MAX_ATTEMPTS = 10
 _LOGIN_WINDOW_SECONDS = 60
-
-
-# ==================== 依赖字段读取 ====================
-#
-# 统一规则: **``depends_on`` 是唯一权威字段**（PluginForge BasePlugin 原生）。
-# ``dependencies`` 仅作历史兼容别名，读到即发一次性警告，下个大版本移除。
-#
-# 支持声明形态（与 PluginForge 一致）:
-#     depends_on = ["foo", "bar"]                # list / tuple / set
-#     depends_on = {"foo": ">=1.0", "bar": None} # dict: 键为依赖名
-#     depends_on = None                          # 显式无依赖
-#
-# 已按插件名去重的警告集合（同一插件只警告一次，避免日志刷屏）。
-_DEPRECATED_DEPS_WARNED: set[str] = set()
-
-
-def _read_depends_on(obj: Any, *, plugin_name: str) -> list[str]:
-    """从插件实例/类读取依赖名列表；统一到 PluginForge 的 ``depends_on``。
-
-    优先取 ``depends_on``；为 ``None`` 时尝试读 ``dependencies``（弃用别名，
-    发一次性警告）。显式空列表 ``[]`` **不会**被视为"未声明"，因此不会
-    回退到别名 —— 这修掉了原 `or` 短路写法的误判。
-
-    Returns:
-        依赖名列表；未声明或非法形态时返回空列表。
-    """
-    raw = getattr(obj, "depends_on", None)
-
-    if raw is None:
-        legacy = getattr(obj, "dependencies", None)
-        if legacy is not None:
-            if plugin_name not in _DEPRECATED_DEPS_WARNED:
-                _DEPRECATED_DEPS_WARNED.add(plugin_name)
-                log.warning(
-                    "插件 %r 使用已弃用的 ``dependencies`` 属性；"
-                    "请改用 PluginForge 原生的 ``depends_on``（下个大版本将移除兼容）",
-                    plugin_name,
-                )
-            raw = legacy
-
-    if raw is None:
-        return []
-    if isinstance(raw, dict):
-        return list(raw.keys())
-    if isinstance(raw, (list, tuple, set)):
-        return list(raw)
-    return []
 
 
 # ==================== 路由表 ====================
@@ -193,7 +146,7 @@ class WebUI:
         self._app = app
         self._host = host
         self._port = port
-        self._config_dir = app._config_path.parent / "plugins"
+        self._config_dir = app.config_path.parent / "plugins"
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._ws_clients: set[web.WebSocketResponse] = set()
@@ -601,152 +554,66 @@ class WebUI:
     # ==================== 插件状态 ====================
 
     def _current_load_errors(self) -> dict[str, str]:
-        """当前仍应展示的加载错误。
+        """当前仍应展示的加载 / 启用错误。
 
-        过滤规则:
-          1. 已经在 active 中的插件 → 视为加载成功，移除其历史错误；
-          2. 本次会话中被明确处理过的插件（成功启用 / 正常停用）→ 移除残留错误。
+        正在运行的插件一定没有错误；本次会话中被明确处理过（成功启用 / 正常停用）
+        的插件也不再展示残留错误。
         """
         try:
-            errors = dict(self._app._pm.get_load_errors())
+            errors = self._app.plugins.errors()
         except Exception:
-            log.exception("读取 load_errors 失败")
+            log.exception("读取插件错误失败")
             return {}
-
-        # 正在运行 → 一定没有加载错误
-        for p in self._app._pm.get_active_plugins():
-            errors.pop(p.name, None)
-
-        # 本次会话已明确处理过的插件 → 不再展示旧错误
-        if self._dismissed_errors:
-            for name in self._dismissed_errors:
-                errors.pop(name, None)
-
+        running = {p.name for p in self._app.plugins.enabled()}
+        for name in running | self._dismissed_errors:
+            errors.pop(name, None)
         return errors
 
-    def _get_plugin_dependencies(self, name: str) -> list[str]:
-        """获取插件声明的依赖名列表（可能为空）。
-
-        唯一权威字段是 PluginForge 的 ``depends_on``。历史别名
-        ``dependencies`` 仍可读，但会触发一次性弃用警告（见模块级
-        :func:`_read_depends_on`）。
-
-        优先读活跃实例（实例属性可能被运行时覆盖），再退回已发现的类。
-        """
-        pm = self._app._pm
-
-        for p in pm.get_active_plugins():
-            if p.name == name:
-                return _read_depends_on(p, plugin_name=name)
-
-        cls = self._app.discovered_plugins.get(name)
-        if cls is None:
-            return []
-        return _read_depends_on(cls, plugin_name=name)
-
     def _unmet_dependencies(self, name: str) -> list[str]:
-        """返回尚未启用/激活的依赖名。"""
-        deps = self._get_plugin_dependencies(name)
-        if not deps:
+        """返回尚未启用的依赖名。"""
+        info = self._app.plugins.info(name)
+        if info is None:
             return []
-        enabled = set(self._read_enabled_list())
-        active = {p.name for p in self._app._pm.get_active_plugins()}
-        return [d for d in deps if d not in enabled and d not in active]
+        running = {p.name for p in self._app.plugins.enabled()}
+        return [d for d in info.dependencies if d not in running]
 
     # ==================== 插件 API ====================
 
     async def _api_plugins(self, request: web.Request) -> web.Response:
-        pm = self._app._pm
-        active = {p.name: p for p in pm.get_active_plugins()}
         enabled = set(self._read_enabled_list())
-
-        discovered: dict[str, type] = self._app.discovered_plugins
-        all_names = set(active) | set(discovered) | enabled
+        running = {p.name for p in self._app.plugins.enabled()}
         errors = self._current_load_errors()
 
         plugins_data = []
-        for name in sorted(all_names):
-            plugin = active.get(name)
-            cls = discovered.get(name)
-            meta = plugin if plugin is not None else cls
-
-            deps = self._get_plugin_dependencies(name)
-            missing = [d for d in deps if d not in enabled and d not in active]
-
+        for info in self._app.plugins.infos():
+            missing = [d for d in info.dependencies if d not in running]
             plugins_data.append(
                 {
-                    "name": name,
-                    "version": getattr(meta, "version", "-") if meta else "-",
-                    "description": getattr(meta, "description", "") if meta else "",
-                    "activated": name in active,  # 运行中实例
-                    "enabled": name in enabled,  # app.yaml 白名单
-                    "has_config": (self._config_dir / f"{name}.yaml").exists(),
-                    "error": errors.get(name, ""),
-                    "dependencies": deps,
+                    "name": info.name,
+                    "version": info.version,
+                    "description": info.description,
+                    "activated": info.name in running,
+                    "enabled": info.name in enabled,
+                    "has_config": (self._config_dir / f"{info.name}.yaml").exists(),
+                    "error": errors.get(info.name, ""),
+                    "dependencies": list(info.dependencies),
                     "missing_dependencies": missing,
                 }
             )
-
         return web.json_response({"plugins": plugins_data})
 
-    # ---------- 重扫描宿主接口的探测 ----------
-    def _resolve_rescan_callable(self):
-        """只查宿主 FcatbotApp 上的重扫描方法。
-
-        刻意不 fallback 到 PluginManager：
-          - discover_plugins() / rediscover() 会连带激活插件，
-            不符合「先发现、用户再决定」的语义
-          - 且 PluginManager 不允许改动，不依赖其内部实现
-        找不到 → 返回 None → 接口 501，不做任何猜测。
-        """
-        for attr in ("rescan_plugins", "scan_plugins"):
-            fn = getattr(self._app, attr, None)
-            if callable(fn):
-                return fn
-        return None
-
     async def _api_rescan(self, request: web.Request) -> web.Response:
-        """重新扫描插件目录，动态加载新增/移除插件。
-
-        - 只重扫「已发现插件」列表，不做任何 enable/disable 副作用；
-          实际启用仍走 /toggle。
-        - 前后做 diff，把新增/移除结果返回给前端。
-        - 扫描成功后会清掉已消失插件的忽略标记，避免残留脏状态。
-        """
-        rescan = self._resolve_rescan_callable()
-        if rescan is None:
-            return web.json_response(
-                {
-                    "ok": False,
-                    "message": (
-                        "宿主未提供插件扫描接口。"
-                        "请在 FcatbotApp / PluginManager 上暴露 "
-                        "rescan_plugins() / scan_plugins() / discover_plugins() 之一。"
-                    ),
-                },
-                status=501,
-            )
-
-        # 记录扫描前的插件集合（读一次快照，避免边扫边变）
-        before = set(self._app.discovered_plugins.keys())
-
+        """重新扫描插件目录：只刷新"已发现"列表，不做任何 enable / disable。"""
         try:
-            result = rescan()
-            if inspect.isawaitable(result):
-                result = await result
+            result = self._app.rescan_plugins()
         except Exception as exc:
             log.exception("重扫描插件失败")
             return web.json_response(
-                {"ok": False, "message": f"重扫描失败: {exc}"},
-                status=500,
+                {"ok": False, "message": f"重扫描失败: {exc}"}, status=500
             )
 
-        # 重新读取（扫描可能替换了字典对象）
-        after = set(self._app.discovered_plugins.keys())
-        added = sorted(after - before)
-        removed = sorted(before - after)
-
-        # 消失的插件：清掉它的忽略标记 & 历史错误缓存
+        added = list(result.get("added", []))
+        removed = list(result.get("removed", []))
         for name in removed:
             self._dismissed_errors.discard(name)
 
@@ -766,7 +633,7 @@ class WebUI:
                 "message": msg,
                 "added": added,
                 "removed": removed,
-                "total": len(after),
+                "total": len(self._app.plugins.discovered),
             }
         )
 
@@ -894,20 +761,23 @@ class WebUI:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
 
-        # 尝试刷新配置
-        refresh = getattr(self._app._pm, "refresh_config", None)
-        if callable(refresh):
-            try:
-                refresh()
-            except Exception:
-                log.exception("refresh_config failed")
-
-        return web.json_response({"ok": True, "message": "已保存"})
+        # 让运行中的插件热加载新配置（未运行则只在下次启用时读取）
+        try:
+            ok, note = await self._app.reload_plugin_config(name)
+        except Exception:
+            log.exception("reload_plugin_config failed")
+            note = "，但热加载失败（详见日志）"
+        else:
+            if not ok:
+                return web.json_response(
+                    {"ok": False, "message": f"已保存，{note}"}, status=400
+                )
+        return web.json_response({"ok": True, "message": f"已保存，{note}"})
 
     # ==================== 命令 API ====================
 
     async def _api_commands(self, request: web.Request) -> web.Response:
-        specs = self._app._commands.all_roots()
+        specs = self._app.commands.all_roots()
         return web.json_response(
             {
                 "commands": [
@@ -926,16 +796,12 @@ class WebUI:
     # ==================== 插件页面 ====================
 
     def _active_plugin(self, name: str):
-        """按插件类属性 ``name`` 查找当前活跃实例。"""
+        """按插件 ID 查找当前启用中的实例。"""
         try:
-            plugins = self._app._pm.get_active_plugins()
+            return self._app.plugins.get(name)
         except Exception:
-            log.exception("读取活跃插件失败")
+            log.exception("读取启用中的插件失败")
             return None
-        for plugin in plugins:
-            if getattr(plugin, "name", None) == name:
-                return plugin
-        return None
 
     def _webui_pages_for(self, plugin) -> WebUIPages | None:
         """获取插件声明的页面集合（按实例缓存）。
@@ -973,14 +839,14 @@ class WebUI:
     async def _api_pages(self, request: web.Request) -> web.Response:
         """返回活跃插件挂载的可视化页面清单（供前端导航使用）。"""
         try:
-            plugins = list(self._app._pm.get_active_plugins())
+            plugins = self._app.plugins.enabled()
         except Exception:
-            log.exception("读取活跃插件失败")
+            log.exception("读取启用中的插件失败")
             plugins = []
 
         items: list[dict[str, Any]] = []
         for plugin in plugins:
-            name = getattr(plugin, "name", None)
+            name = plugin.name
             if not name:
                 continue
             pages = self._webui_pages_for(plugin)
@@ -1032,9 +898,7 @@ class WebUI:
             for key, value in params.items():
                 request.match_info[key] = value
             try:
-                result = handler(request)
-                if inspect.isawaitable(result):
-                    result = await result
+                result = await invoke(handler, request)
             except web.HTTPException:
                 raise
             except asyncio.CancelledError:
@@ -1103,7 +967,7 @@ class WebUI:
             await ws.send_json({"type": "prompt", "text": f"> {text}"})
             log.info("WebConsole: %s", text)
             tokens = text.split()
-            spec, args = self._app._commands.find(tokens)
+            spec, args = self._app.commands.find(tokens)
             if spec is None:
                 log.info("WebConsole: unknown command: %s", text)
                 await ws.send_json({"type": "error", "text": f"未知命令: {text}"})
@@ -1112,9 +976,7 @@ class WebUI:
                 log.info("WebConsole: command needs subcommand: %s", text)
                 await ws.send_json({"type": "info", "text": "(该命令需要子命令)"})
                 return
-            result = spec.handler(args)
-            if inspect.isawaitable(result):
-                result = await result
+            result = await invoke(spec.handler, args)
             if result:
                 await ws.send_json({"type": "output", "text": str(result)})
         except Exception as exc:
@@ -1193,7 +1055,7 @@ class WebUI:
     # ==================== config/app.yaml 读写 ====================
 
     def _read_app_config(self) -> dict:
-        path = self._app._config_path
+        path = self._app.config_path
         if not path.exists():
             return {}
         try:
@@ -1203,7 +1065,7 @@ class WebUI:
             return {}
 
     def _write_app_config(self, data: dict) -> None:
-        path = self._app._config_path
+        path = self._app.config_path
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             yaml.dump(data, f, allow_unicode=True, sort_keys=False)
@@ -1233,7 +1095,7 @@ class WebUI:
 
     def _known_plugin_names(self) -> list[str]:
         """当前已知的插件名（活跃 + 发现）。"""
-        names = {p.name for p in self._app._pm.get_active_plugins()}
+        names = {p.name for p in self._app.plugins.enabled()}
         names |= set(self._app.discovered_plugins)
         return sorted(names)
 
@@ -1243,8 +1105,7 @@ class WebUI:
         语义保留 ``enabled=None``（全启用）:
         - 若 ``enabled`` 为 None，禁用走 ``disabled`` 黑名单；
         - 若 ``enabled`` 是列表，禁用/启用维护该列表。
-        这样既保持与 PluginForge 一致的缺省语义，也不会在首次切换时把
-        所有已知插件意外写进白名单。
+        这样不会在首次切换时把所有已知插件意外写进白名单。
         """
         data = self._read_app_config()
         plugins = data.setdefault("plugins", {})

@@ -2,9 +2,11 @@
 
 设计要点:
 - 服务名全局唯一。同名服务重复注册抛 ServiceConflict（可用 force=True 覆盖）。
-- 插件通过类属性 provides 声明自己提供的服务。
-- 消费方通过 require_service(name) 获取服务实例。
-- 插件卸载时其服务自动注销。
+- 每个服务都记有**提供者**（插件 ID；框架自身提供的服务用 :data:`~fcatbot.kernel.ids.CORE`），
+  插件停用时按提供者一次性注销其全部服务。
+- 插件通过类属性 ``provides`` 声明自己提供的服务（见
+  :func:`fcatbot.kernel.plugins.register_services`），消费方通过 ``require`` / ``resolve``
+  获取实例。
 - 提供 wait_for(name) 用于跨插件异步依赖（当依赖关系无法通过 depends_on 静态表达时）。
 """
 
@@ -142,62 +144,3 @@ class ServiceRegistry:
             if fut in waiters:
                 waiters.remove(fut)
             raise
-
-    # ---------- 从插件声明注册 ----------
-    def register_from_plugin(self, plugin: Any) -> None:
-        """读取插件的 provides 类属性，注册所有声明的服务。
-
-        provides 值可以是:
-        - None            → 用插件实例自身作为服务
-        - "attr_name"     → 用 plugin.attr_name 作为服务
-        - SomeType        → 实例化 SomeType 并挂到同名短名属性，再注册
-        - 其他对象         → 直接作为服务实例
-        """
-        provides = getattr(type(plugin), "provides", None) or {}
-        if not provides:
-            return
-
-        for svc_name, contract in provides.items():
-            try:
-                instance = self._resolve_instance(plugin, svc_name, contract)
-                self.register(
-                    svc_name,
-                    instance,
-                    provider=plugin.name,
-                    version=getattr(plugin, "version", "1.0.0"),
-                )
-            except ServiceConflict:
-                log.exception(
-                    "Service '%s' from plugin '%s' conflicts with existing",
-                    svc_name,
-                    plugin.name,
-                )
-            except Exception:
-                log.exception(
-                    "Failed to register service '%s' from plugin '%s'",
-                    svc_name,
-                    plugin.name,
-                )
-
-    @staticmethod
-    def _resolve_instance(plugin: Any, svc_name: str, contract: Any) -> Any:
-        short_name = svc_name.split(".")[-1]
-
-        if contract is None:
-            return plugin
-
-        if isinstance(contract, str):
-            instance = getattr(plugin, contract, None)
-            if instance is None:
-                raise ServiceError(
-                    f"provides['{svc_name}'] points to missing attribute "
-                    f"'{contract}' on plugin '{plugin.name}'"
-                )
-            return instance
-
-        if isinstance(contract, type):
-            instance = contract()
-            setattr(plugin, short_name, instance)
-            return instance
-
-        return contract

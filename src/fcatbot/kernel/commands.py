@@ -19,16 +19,15 @@
         @cmd_weather.sub_command("set", aliases=["config"])   # 名字从方法名推导
         def set_city(self, args): ...
 
-父级声明的两种方式:
-
-- **推荐**: ``@parent.sub_command(...)`` —— 声明期即 ``_attach``，重名冲突在类定义阶段抛错；
-- **兼容**: ``@console_command(..., parent="lp")`` —— 声明期父节点可能尚未定义，
-  由 :func:`scan_plugin_commands` 在扫描期按名字解析并补 ``_attach``。
+子命令只能用 ``@parent.sub_command(...)`` 声明：声明期即 ``_attach``，重名冲突在类
+定义阶段抛错。
 
 分发约定:
 
-- 处理器可同步或异步（``CommandHandler`` 已声明 ``Awaitable``）；
+- 处理器可同步或异步（统一经 :func:`~fcatbot.kernel.hooks.invoke` 分发）；
 - 声明 ``context`` 形参的处理器由分发器注入 :class:`CommandContext`（见 :func:`accepts_context`）；
+- 第一个形参注解为 :class:`~fcatbot.kernel.args.CommandArgs` 时，分发器把 token 列表包装成
+  参数流再传入（``args.next()`` / ``args.rest_join()`` …）；否则原样传 ``list[str]``；
 - 命令级门禁走 ``spec.resolved_permission()``，动作级门禁由处理器内部自行校验。
 """
 
@@ -38,11 +37,16 @@ import inspect
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
+
+from fcatbot.kernel.args import CommandArgs
+from fcatbot.kernel.hooks import invoke
+from fcatbot.kernel.ids import CORE
 
 log = logging.getLogger("fcatbot.commands")
 
-CommandHandler = Callable[..., Any | Awaitable[Any]]
+#: 命令处理器：同步或异步均可，返回文本结果（或 ``None``）。
+CommandHandler = Callable[..., Any]
 CommandCompletionProvider = Callable[[list[str]], Iterable[str]]
 
 
@@ -80,6 +84,28 @@ def accepts_context(handler: Any) -> bool:
     return "context" in parameters
 
 
+def wants_command_args(handler: Any) -> bool:
+    """判断处理器是否把第一个形参声明为 :class:`CommandArgs`（按类型注解）。
+
+    ``from __future__ import annotations`` 下注解是字符串，因此同时接受
+    ``"CommandArgs"`` / ``"fcatbot.kernel.args.CommandArgs"`` 这类写法。
+    """
+    try:
+        parameters = inspect.signature(handler).parameters
+    except (TypeError, ValueError):
+        return False
+    first = next(iter(parameters.values()), None)
+    if first is None:
+        return False
+    annotation = first.annotation
+    if isinstance(annotation, str):
+        return annotation.split("[")[0].split(".")[-1].strip("\"'") == "CommandArgs"
+    return (
+        annotation is CommandArgs
+        or getattr(annotation, "__origin__", None) is CommandArgs
+    )
+
+
 @dataclass
 class CommandSpec:
     """单个命令的运行时元数据（供 CommandRegistry 使用）。"""
@@ -96,11 +122,13 @@ class CommandSpec:
     completer: CommandCompletionProvider | None = None
 
     def resolved_permission(self) -> str:
+        """命令级权限节点：显式 ``permission`` 优先，否则 ``<插件 ID>:command.<名>``。
+
+        框架内置命令的插件 ID 是 :data:`~fcatbot.kernel.ids.CORE`。
+        """
         if self.permission:
             return self.permission
-        if self.plugin and self.plugin != "__framework__":
-            return f"{self.plugin}:command.{self.name}"
-        return f"console:command.{self.name}"
+        return f"{self.plugin or CORE}:command.{self.name}"
 
     def full_name(self) -> str:
         parts: list[str] = [self.name]
@@ -116,7 +144,7 @@ class CommandSpec:
         return self.full_name()
 
     def source_text(self) -> str:
-        return self.plugin or "framework"
+        return self.plugin or CORE
 
 
 # ---------- 声明期 API ----------
@@ -139,10 +167,7 @@ class CommandNode:
     作为**挂载点**：``node.sub_command`` 在类定义阶段就把子节点挂上，
     避免运行时再做"父名 → 子 spec"的字符串解析。
 
-    ``parent`` 字段支持两种取值：
-
-    - ``CommandNode | None``：由 ``sub_command`` 声明期注入；
-    - ``str``：老式 ``parent="lp"`` 写法，由 :func:`scan_plugin_commands` 扫描期解析。
+    ``parent`` 为 ``None`` 表示顶层命令，否则指向父节点（由 ``sub_command`` 注入）。
     """
 
     __slots__ = (
@@ -169,7 +194,6 @@ class CommandNode:
         aliases: list[str] | None = None,
         permission: str = "",
         completer: CommandCompletionProvider | None = None,
-        parent: "CommandNode | str | None" = None,
     ) -> None:
         self.func = func
         self.name = name or _derive_name(getattr(func, "__name__", "cmd"))
@@ -178,7 +202,7 @@ class CommandNode:
         self.aliases = list(aliases or [])
         self.permission = permission
         self.completer = completer
-        self.parent: "CommandNode | str | None" = parent
+        self.parent: "CommandNode | None" = None
         self.subcommands: dict[str, CommandNode] = {}
         self._children: list[CommandNode] = []
         self._attr_name: str | None = None
@@ -209,7 +233,8 @@ class CommandNode:
         """
 
         def deco(f):
-            child = CommandNode(f, parent=self, **kwargs)
+            child = CommandNode(f, **kwargs)
+            child.parent = self
             self._attach(child)
             return child
 
@@ -220,11 +245,11 @@ class CommandNode:
         return deco
 
     def _attach(self, child: "CommandNode") -> None:
-        if child.name in self.subcommands:
-            raise CommandConflict(child.name, "<subcommand>")
-        for alias in child.aliases:
-            if alias in self.subcommands:
-                raise CommandConflict(alias, "<subcommand>")
+        if child.parent is not self:
+            raise CommandError(f"命令 {child.name!r} 已挂在其他父命令下")
+        for key in (child.name, *child.aliases):
+            if key in self.subcommands:
+                raise CommandConflict(key, self.name)
         self._children.append(child)
         self.subcommands[child.name] = child
         for alias in child.aliases:
@@ -234,11 +259,9 @@ class CommandNode:
     def full_name(self) -> str:
         parts = [self.name]
         p = self.parent
-        while p is not None and not isinstance(p, str):
+        while p is not None:
             parts.append(p.name)
             p = p.parent
-        if isinstance(p, str):
-            parts.append(p)
         return " ".join(reversed(parts))
 
 
@@ -370,53 +393,20 @@ class CommandRegistry:
 
 
 def scan_plugin_commands(plugin: Any, plugin_name: str) -> list[CommandSpec]:
-    """扫描实例上的所有 ``CommandNode``，转换为顶层 ``CommandSpec`` 树。
-
-    支持两种父级声明：
-
-    - ``@parent.sub_command(...)`` —— 声明期已 ``_attach``，这里直接复用；
-    - ``@console_command(..., parent="lp")`` —— 声明期父节点可能尚未定义，
-      这里在扫描期按名字解析并补 ``_attach``（向后兼容）。
-    """
-    # 1) 收集全部节点
-    nodes: dict[int, CommandNode] = {}
-    for attr_name in dir(type(plugin)):
-        attr = getattr(type(plugin), attr_name, None)
-        if isinstance(attr, CommandNode):
-            nodes[id(attr)] = attr
-
-    # 2) 字符串父级 → 节点引用（向后兼容）
-    by_name: dict[str, CommandNode] = {}
-    for node in nodes.values():
-        by_name.setdefault(node.name, node)
-    for node in nodes.values():
-        parent_ref = node.parent
-        if not isinstance(parent_ref, str):
-            continue
-        parent = by_name.get(parent_ref)
-        if parent is None:
-            raise CommandError(f"Command '{node.name}': unknown parent '{parent_ref}'")
-        node.parent = parent
-        if node not in parent._children:
-            parent._attach(node)
-
-    # 3) 展开根节点
-    top_level: list[CommandSpec] = []
+    """扫描实例上的所有 ``CommandNode``，转换为顶层 ``CommandSpec`` 树（按命令名排序）。"""
+    roots: list[CommandSpec] = []
     seen: set[int] = set()
-
     for attr_name in dir(type(plugin)):
-        attr = getattr(type(plugin), attr_name, None)
-        if not isinstance(attr, CommandNode):
+        node = getattr(type(plugin), attr_name, None)
+        if (
+            not isinstance(node, CommandNode)
+            or node.parent is not None
+            or id(node) in seen
+        ):
             continue
-        if attr.parent is not None:
-            continue  # 非根节点，由父节点递归处理
-        if id(attr) in seen:
-            continue
-        seen.add(id(attr))
-        top_level.append(_node_to_spec(attr, plugin, plugin_name))
-
-    top_level.sort(key=lambda s: s.name)
-    return top_level
+        seen.add(id(node))
+        roots.append(_node_to_spec(node, plugin, plugin_name))
+    return sorted(roots, key=lambda spec: spec.name)
 
 
 def _node_to_spec(node: CommandNode, plugin: Any, plugin_name: str) -> CommandSpec:
@@ -452,37 +442,31 @@ async def dispatch_command(
     tokens: list[str],
     *,
     context: CommandContext,
-    is_allowed: Callable[[CommandContext, str], bool | Awaitable[bool]],
+    is_allowed: Callable[[CommandContext, str], Any],
 ) -> str | None:
     """解析、鉴权、调度一条命令。返回 None 表示未命中。
 
     - **命令级门禁**走 ``spec.resolved_permission()``；控制台放行由 ``is_allowed`` 决定；
     - **动作级门禁**（如 ``luckperms.user.permission.set``）由处理器内部 ``_authorize`` 负责；
-    - 处理器同步返回透传；协程（如 ``cmd_editor`` / ``cmd_applyedits``）在这里被 await。
+    - ``is_allowed`` 与处理器都可以是同步或异步函数。
     """
     spec, args = registry.find(tokens)
     if spec is None:
         return None
 
     node = spec.resolved_permission()
-    allowed = is_allowed(context, node)
-    if inspect.isawaitable(allowed):
-        allowed = await allowed
-    if not allowed:
+    if not await invoke(is_allowed, context, node):
         return f"[命令] 权限不足: 需要 {node}"
 
     handler = spec.handler
     if handler is None:
         return f"[命令] {spec.full_name()} 未绑定处理器"
 
+    if wants_command_args(handler):
+        args = CommandArgs(args)  # type: ignore[assignment]
     if accepts_context(handler):
-        result = handler(args, context=context)
-    else:
-        result = handler(args)
-
-    if inspect.isawaitable(result):
-        result = await result
-    return result
+        return await invoke(handler, args, context=context)
+    return await invoke(handler, args)
 
 
 def make_is_allowed(manager_provider: Callable[[], Any | None]):

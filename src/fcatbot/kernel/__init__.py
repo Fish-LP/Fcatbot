@@ -1,15 +1,22 @@
-"""Fcatbot 内核: 平台无关的核心抽象（架构 §2.3）。
+"""Fcatbot 内核: 平台无关的核心抽象。
 
 模块:
-- ``events``       事件基类族 / EventBus / EventChannel（M1）
-- ``entities``     Bot / Contact 等实体抽象（最小骨架，M4 扩展）
+- ``ids``          统一标识（插件 ID / 权限节点 / 账号键）
+- ``hooks``        同步 / 异步单入口分发
+- ``events``       事件基类族 / EventBus / EventChannel
+- ``plugins``      FcatbotPlugin 基类（统一生命周期 + 作用域 + 装配）
+- ``manager``      PluginManager（发现 / 依赖 / 启停 / 重载 / 配置）
+- ``loader``       三模式插件加载器（包 / 单文件 / ZIP）
+- ``decorators``   ``@on_event``
 - ``commands``     CommandRegistry / CommandSpec / CommandContext
+- ``router``       命令系统唯一入口
+- ``args``         命令参数解析
 - ``permissions``  PermissionService 协议与实现（AllowAll / Null / LuckPerms）
 - ``services``     ServiceRegistry（跨插件服务）
-- ``loader``       三模式插件加载器（包 / 单文件 / ZIP）
-- ``plugins``      FcatbotPlugin 基类（M3 自研内核替换 pluginforge）
-- ``integration``  PluginForge ↔ 总线/命令/服务的临时协调层（M3 移除）
-- ``decorators``   ``@on_event``
+- ``identity``     跨平台统一身份
+- ``userdata``     挂在 uid 上的用户数据
+- ``stone``        PluginConfig / PluginData（配置与运行时数据）
+- ``entities``     Bot / Contact 等实体抽象
 
-依赖规则（ADR-0001）: 内核不依赖 adapter / frontend；跨层共享的抽象在这里定义。
+依赖规则: 内核不依赖 adapter / frontend；跨层共享的抽象在这里定义。
 """

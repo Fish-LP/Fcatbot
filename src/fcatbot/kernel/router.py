@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Awaitable, Callable, Optional
+from typing import Any, Callable, Optional
 
 from fcatbot.kernel.commands import (
     CommandContext,
@@ -45,7 +45,7 @@ class CommandRouter:
 
     Args:
         registry: 已注册命令的 :class:`CommandRegistry`。
-        is_allowed: 命令级鉴权回调 ``(context, node) -> bool``。
+        is_allowed: 命令级鉴权回调 ``(context, node) -> bool``，同步或异步均可。
             通常由 :func:`fcatbot.kernel.commands.make_is_allowed` 构造。
         tokenizer: 覆盖默认分词。签名 ``(raw: str) -> list[str]``。
         prefix: 若给出，仅处理以此前缀开头的输入；命中后剥离该前缀。
@@ -57,7 +57,7 @@ class CommandRouter:
         self,
         registry: CommandRegistry,
         *,
-        is_allowed: Callable[[CommandContext, str], bool | Awaitable[bool]],
+        is_allowed: Callable[[CommandContext, str], Any],
         tokenizer: Optional[Callable[[str], list[str]]] = None,
         prefix: Optional[str] = None,
         allow_without_prefix: bool = False,

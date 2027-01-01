@@ -1,6 +1,7 @@
 """文件夹 + 单文件 + ZIP 三模式插件加载器。
 
-保留原 fcatbot3 loader.py 的源发现与加载风格，适配 PluginForge 的 BasePlugin。
+加载器只负责"把源码变成插件类"：发现、导入、超时保护、类提取与模块缓存清理。
+依赖排序、实例化与生命周期由 :mod:`fcatbot.kernel.manager` 负责。
 
 支持的源形态（按优先级）:
 - <dir>/<name>/__init__.py   文件夹模式（包）
@@ -9,12 +10,12 @@
 
 插件类提取规则（按优先级）:
 - 若模块定义了 __plugins__ = [Cls1, Cls2]，只取列出的类
-- 否则若模块定义了 __all__ = ["Cls1", "Cls2"]，只取其中是 BasePlugin 子类的类
-- 否则自动扫描模块内所有非抽象 BasePlugin 子类（跳过 re-export 的类）
+- 否则若模块定义了 __all__ = ["Cls1", "Cls2"]，只取其中是 FcatbotPlugin 子类的类
+- 否则自动扫描模块内所有非抽象 FcatbotPlugin 子类（跳过 re-export 的类）
 
 用法:
     loader = PluginLoader([Path("plugins")])
-    classes = loader.discover()          # 返回 list[type[BasePlugin]]
+    classes = loader.discover()          # 返回 list[type[FcatbotPlugin]]
     result = pm.register_plugins(classes)
 
     # 需要感知加载失败时：
@@ -39,107 +40,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 
-from pluginforge import BasePlugin
+from fcatbot.kernel.plugins import FcatbotPlugin
 
 log = logging.getLogger("fcatbot.loader")
 
 _DEFAULT_LOAD_TIMEOUT = 10.0
-
-
-class _AliasModuleLoader:
-    """把别名 ``plugins.<X>`` 指向**已加载**的真实模块 ``<X>``（不重新执行）。"""
-
-    def create_module(self, spec):
-        real = sys.modules.get(spec.name[len("plugins.") :])
-        if real is None:
-            raise ModuleNotFoundError(
-                f"No module named {real.split('.')[0]!r}",
-                name=real,
-            )
-        return real
-
-    def exec_module(self, module) -> None:
-        """模块已在真实名字下执行过，这里无需再做任何事。"""
-
-
-class PluginImportAliasFinder:
-    """兼容旧写法 ``from plugins.<X> import ...`` 的导入别名。
-
-    背景：4.3.1 时期的插件用 ``from plugins.adapter import ...``——那要求
-    ``plugins`` 的**父目录**在 ``sys.path`` 上（源码目录用 ``python -m`` 启动时
-    恰好成立），非可修改安装（wheel + 入口脚本）下必然 ``ModuleNotFoundError``。
-
-    本查找器把 ``plugins.<X>`` 映射到加载器加载的顶级模块 ``<X>``：
-
-    - **同一个模块对象**（create_module 直接返回 sys.modules 里的真实模块），
-      不重复执行源码 → 不会出现 ``plugins.adapter`` 与 ``adapter`` 两套类对象；
-    - ``plugins`` 本体映射为命名空间包（``__path__`` = 各插件目录的父目录）；
-    - 顶级名是已知插件 entry 但尚未加载时，抛 ``ModuleNotFoundError(name=<X>)``
-      ——``_missing_siblings`` 会沿异常链识别出兄弟插件并延后重试；
-    - 顶级名不是任何插件 entry 时放行给常规查找器。
-
-    由 :class:`PluginLoader` 构造时自动安装（进程内单例）。
-    """
-
-    _PREFIX = "plugins."
-
-    def __init__(self) -> None:
-        self._loaders: list["PluginLoader"] = []
-
-    def register(self, loader: "PluginLoader") -> None:
-        if loader not in self._loaders:
-            self._loaders.append(loader)
-
-    # -- importlib 协议 ------------------------------------------------
-
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == "plugins":
-            parents = {
-                str(d.parent) for loader in self._loaders for d in loader._plugin_dirs
-            }
-            if not parents:
-                return None
-            spec = importlib.machinery.ModuleSpec(fullname, None, is_package=True)
-            spec.submodule_search_locations = sorted(parents)
-            return spec
-
-        if not fullname.startswith(self._PREFIX):
-            return None
-        real = fullname[len(self._PREFIX) :]
-
-        existing = sys.modules.get(real)
-        if existing is not None:
-            return importlib.machinery.ModuleSpec(
-                fullname,
-                _AliasModuleLoader(),
-                is_package=hasattr(existing, "__path__"),
-            )
-
-        top = real.split(".", 1)[0]
-        if self._is_plugin_entry(top):
-            # 已知插件但还没轮到加载：报「缺失兄弟插件」风格的错误，让加载器延后重试
-            raise ModuleNotFoundError(
-                f"No module named {real!r}（插件 {top!r} 尚未加载；"
-                f"plugins.{top} 是旧式别名，推荐改用 from {top} import ...）",
-                name=real,
-            )
-        return None
-
-    def _is_plugin_entry(self, top: str) -> bool:
-        return any(loader._entry_exists(top) for loader in self._loaders)
-
-
-#: 进程内唯一的别名查找器（PluginLoader 构造时自动注册）
-_ALIAS_FINDER: PluginImportAliasFinder | None = None
-
-
-def _install_alias_finder(loader: "PluginLoader") -> PluginImportAliasFinder:
-    global _ALIAS_FINDER
-    if _ALIAS_FINDER is None:
-        _ALIAS_FINDER = PluginImportAliasFinder()
-        sys.meta_path.insert(0, _ALIAS_FINDER)
-    _ALIAS_FINDER.register(loader)
-    return _ALIAS_FINDER
 
 
 class PluginLoadError(Exception):
@@ -163,7 +68,7 @@ class PluginLoadErrorGroup(Exception):
 class DiscoverResult:
     """一次 discover 的完整结果。"""
 
-    classes: list[type[BasePlugin]] = field(default_factory=list)
+    classes: list[type[FcatbotPlugin]] = field(default_factory=list)
     errors: list[PluginLoadError] = field(default_factory=list)
 
 
@@ -184,8 +89,6 @@ class PluginLoader:
         #: 由本加载器执行过的模块名（区别于被外部 import 机制抢先加载的模块）
         self._executed: set[str] = set()
         self.last_result: DiscoverResult | None = None
-        # 安装 plugins.<X> → <X> 的导入别名（见 PluginImportAliasFinder）
-        _install_alias_finder(self)
 
     @property
     def plugin_dirs(self) -> list[Path]:
@@ -193,7 +96,7 @@ class PluginLoader:
 
     # ---------- 公共 API ----------
 
-    def discover(self, *, strict: bool = False) -> list[type[BasePlugin]]:
+    def discover(self, *, strict: bool = False) -> list[type[FcatbotPlugin]]:
         """扫描所有插件目录，返回所有插件类。
 
         每个目录下的每个 entry 独立加载。加载失败的 entry 记录到
@@ -213,7 +116,7 @@ class PluginLoader:
             raise PluginLoadErrorGroup(result.errors)
         return result.classes
 
-    def load_class(self, name: str) -> type[BasePlugin]:
+    def load_class(self, name: str) -> type[FcatbotPlugin]:
         """按名称加载单个插件类（用于热重载）。
 
         若 entry 声明了多个插件类，优先返回 name 属性等于 entry 名的那个，
@@ -225,7 +128,7 @@ class PluginLoader:
                 return cls
         return classes[0]
 
-    def load_classes(self, name: str) -> list[type[BasePlugin]]:
+    def load_classes(self, name: str) -> list[type[FcatbotPlugin]]:
         """按名称加载该 entry 下的全部插件类（热重载多插件场景用）。"""
         return self._load_classes_by_name(name)
 
@@ -355,14 +258,14 @@ class PluginLoader:
     def _collect_loaded(
         name: str,
         entry: Path,
-        loaded: list[type[BasePlugin]],
+        loaded: list[type[FcatbotPlugin]],
         out: DiscoverResult,
         failed_names: set[str],
     ) -> None:
         if not loaded:
             failed_names.add(name)
-            out.errors.append(PluginLoadError(name, "no BasePlugin subclass found"))
-            log.warning("No BasePlugin subclass found in %s", entry)
+            out.errors.append(PluginLoadError(name, "no FcatbotPlugin subclass found"))
+            log.warning("No FcatbotPlugin subclass found in %s", entry)
             return
         for cls in loaded:
             out.classes.append(cls)
@@ -452,11 +355,6 @@ class PluginLoader:
                     found.append((zp, "zip"))
         return found
 
-    def _find_source(self, name: str) -> tuple[Path, str] | None:
-        """兼容旧内部接口：返回第一个候选。"""
-        sources = self._find_sources(name)
-        return sources[0] if sources else None
-
     @staticmethod
     def _is_valid_zip(zip_path: Path) -> bool:
         try:
@@ -467,7 +365,7 @@ class PluginLoader:
 
     # ---------- 内部: 加载 ----------
 
-    def _load_classes_by_name(self, name: str) -> list[type[BasePlugin]]:
+    def _load_classes_by_name(self, name: str) -> list[type[FcatbotPlugin]]:
         """按 name 加载插件类，跨目录多个候选源依次回退。"""
         sources = self._find_sources(name)
         if not sources:
@@ -480,8 +378,8 @@ class PluginLoader:
                 classes = self._extract_plugin_classes(name, module)
                 if classes:
                     return classes
-                last_err = PluginLoadError(name, f"no BasePlugin in {path}")
-                log.warning("No BasePlugin subclass found in %s", path)
+                last_err = PluginLoadError(name, f"no FcatbotPlugin in {path}")
+                log.warning("No FcatbotPlugin subclass found in %s", path)
             except KeyboardInterrupt:
                 raise
             except BaseException as exc:
@@ -638,20 +536,20 @@ class PluginLoader:
     def _is_plugin_class(obj: object, *, allow_base: bool = False) -> bool:
         return (
             isinstance(obj, type)
-            and issubclass(obj, BasePlugin)
-            and (allow_base or obj is not BasePlugin)
+            and issubclass(obj, FcatbotPlugin)
+            and (allow_base or obj is not FcatbotPlugin)
             and not inspect.isabstract(obj)
         )
 
     @classmethod
     def _extract_plugin_classes(
         cls, name: str, module: ModuleType
-    ) -> list[type[BasePlugin]]:
+    ) -> list[type[FcatbotPlugin]]:
         """按优先级提取插件类。
 
         1) 模块显式声明 __plugins__ = [Cls, ...]（或 tuple）→ 只取列出的类
-        2) 否则模块声明 __all__ = ["Cls", ...] → 取其中为 BasePlugin 子类的类
-        3) 否则自动扫描模块内所有非抽象 BasePlugin 子类
+        2) 否则模块声明 __all__ = ["Cls", ...] → 取其中为 FcatbotPlugin 子类的类
+        3) 否则自动扫描模块内所有非抽象 FcatbotPlugin 子类
            （跳过 __module__ 指向其他模块的 re-export 类）
         """
         # 1) __plugins__ 显式导出
@@ -663,14 +561,14 @@ class PluginLoader:
                     f"__plugins__ must be list or tuple, "
                     f"got {type(explicit).__name__}",
                 )
-            result: list[type[BasePlugin]] = []
+            result: list[type[FcatbotPlugin]] = []
             for c in explicit:
                 if cls._is_plugin_class(c):
                     result.append(c)
                 else:
                     log.warning(
                         "Plugin '%s': __plugins__ entry %r is not a valid "
-                        "BasePlugin subclass, ignored",
+                        "FcatbotPlugin subclass, ignored",
                         name,
                         c,
                     )
@@ -696,7 +594,7 @@ class PluginLoader:
 
         # 3) 自动扫描。用 vars() 而不是 dir()，避免触发模块级 __getattr__
         #    导致懒加载型插件的导入副作用或阻塞。
-        candidates: list[type[BasePlugin]] = []
+        candidates: list[type[FcatbotPlugin]] = []
         for attr_name, obj in list(vars(module).items()):
             if not cls._is_plugin_class(obj):
                 continue

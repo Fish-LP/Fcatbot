@@ -28,7 +28,7 @@
 :meth:`PluginSpec.context` 提供，键集固定:
 
     name / class_name / description / author / version /
-    prefix / app_version / api_version
+    prefix / app_version
 
 这样模板文件可以直接被文本编辑器 / 翻译工具处理，也便于下游 fork 做本地化。
 
@@ -38,7 +38,8 @@
 
 约定（与框架一致）:
 
-- 插件名用作 ``FcatbotPlugin.name`` 与权限节点前缀；建议小写下划线命名；
+- 插件名即插件 ID（``FcatbotPlugin.name``），同时是目录名、配置文件名、数据目录、
+  权限命名空间与事件来源；只能用字母 / 数字 / 下划线 / 连字符，建议小写下划线；
 - 单一插件直接使用**公共 API**（``from fcatbot import ...``），不 import 内部模块；
 - ``default_config`` 会由宿主在启动时自动落盘为 ``config/plugins/<name>.yaml``；
 - 生成的包/单文件均可被 :class:`fcatbot.kernel.loader.PluginLoader` 发现（三模式加载器）。
@@ -56,7 +57,7 @@ from pathlib import Path
 from string import Template
 from typing import Iterable
 
-from fcatbot import __api_version__, __version__
+from fcatbot import __version__
 
 __all__ = ["PluginSpec", "ScaffoldError", "create_plugin", "main"]
 
@@ -141,7 +142,6 @@ class PluginSpec:
     prefix: str = ""  # 聊天触发前缀（默认 "!<name>"）
     # 类属性（非 dataclass 字段）：模板渲染上下文用，跟随当前框架版本。
     app_version = __version__
-    api_version = __api_version__
 
     def normalized(self) -> "PluginSpec":
         """补齐默认值并校验，返回规范化后的新规格。"""
@@ -181,7 +181,6 @@ class PluginSpec:
             "version": self.version,
             "prefix": self.prefix,
             "app_version": self.app_version,
-            "api_version": self.api_version,
         }
 
 
@@ -347,9 +346,11 @@ def run_cli(args: argparse.Namespace) -> int:
     for path in written:
         print(f"  + {path}")
     print("\n下一步:")
-    print(f"  1. 在 config/app.yaml 的 plugins.enabled 中加入 '{spec.name}'")
-    print("  2. 启动宿主: fcatbot")
-    print(f"  3. 控制台执行 '{spec.name}' 验证命令；聊天触发前缀 '{spec.prefix}'")
+    print("  1. 启动宿主: fcatbot（默认启用 plugins/ 下全部插件；")
+    print(
+        "     只想启用部分插件时，在 config/app.yaml 的 plugins.enabled 中列出插件 ID）"
+    )
+    print(f"  2. 控制台执行 '{spec.name}' 验证命令；聊天触发前缀 '{spec.prefix}'")
     return 0
 
 

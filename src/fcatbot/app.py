@@ -1,25 +1,23 @@
-"""Fcatbot 宿主应用: 装配、启动、停止与 CLI 入口（架构 §2.3 的 ``app.py``）。
+"""Fcatbot 宿主应用: 装配、启动、停止与 CLI 入口。
 
-- ``FcatbotApp`` 负责基础设施装配（总线/权限/服务/命令/插件/前端）；
-- ``main()`` 为 CLI 入口（``pyproject`` 的 ``fcatbot`` 脚本指向 ``fcatbot.app:main``）；
-- 仓库根 ``main.py`` 保留为兼容启动器（``python main.py``）。
+- ``FcatbotApp`` 负责基础设施装配（总线 / 权限 / 服务 / 命令 / 身份 / 插件 / 前端）；
+- :meth:`FcatbotApp.start` / :meth:`FcatbotApp.stop` 是无头的启动 / 停止入口
+  （测试与嵌入场景直接调用）；:meth:`FcatbotApp.run` 在此之上叠加控制台；
+- ``main()`` 为 CLI 入口（``pyproject`` 的 ``fcatbot`` 脚本指向 ``fcatbot.app:main``）。
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import inspect
 import logging
-import re
 import sys
 from pathlib import Path
 from typing import Any
 
 import yaml
-from pluginforge import PluginManager
 
-from fcatbot import __api_version__, __version__
+from fcatbot import __version__
 from fcatbot.adapter.spec import UNKNOWN_PLATFORM, TransportSpec
 from fcatbot.adapter.transports import (
     ForwardWebSocketTransport,
@@ -31,10 +29,11 @@ from fcatbot.frontend.console import ConsoleApp, console_print
 from fcatbot.kernel.commands import CommandContext, CommandRegistry
 
 # Event 同时作为 ``fcatbot.app.Event`` 对外可见（宿主模块沿用旧引用习惯）
-from fcatbot.kernel.events import Event, EventBus
-from fcatbot.kernel.identity import IdentityRegistry
-from fcatbot.kernel.integration import IntegrationLayer
+from fcatbot.kernel.events import Event, EventBus, Subscription
+from fcatbot.kernel.identity import IdentityRegistry, resolve_subject
+from fcatbot.kernel.ids import CORE
 from fcatbot.kernel.loader import PluginLoader
+from fcatbot.kernel.manager import PluginManager
 from fcatbot.kernel.permissions import (
     AllowAllPermissionService,
     LuckPermsAdapter,
@@ -49,8 +48,6 @@ from fcatbot.webui.server import WebUI
 
 log = logging.getLogger("fcatbot")
 
-# fcatbot/app.py —— 常量区（放在 log 定义之后、safe_name 之前）
-
 DEFAULT_APP_CONFIG: dict[str, Any] = {
     "default_language": "zh-CN",
     "console": {
@@ -59,7 +56,8 @@ DEFAULT_APP_CONFIG: dict[str, Any] = {
     },
     "plugins": {
         "dirs": ["plugins"],
-        "enabled": [],
+        # 可选白名单 / 黑名单（插件 ID 列表）。两者都缺省时启用全部已发现的插件；
+        # 要"只启用部分"请显式写 enabled: [a, b]，要"排除个别"请写 disabled: [c]。
         "data_dir": "data",
     },
     "permissions": {
@@ -111,14 +109,6 @@ DEFAULT_APP_CONFIG: dict[str, Any] = {
         "cookie_secure": False,
     },
 }
-
-
-def safe_name(name: str, *, max_length: int = 64) -> str:
-    # 只允许字母数字下划线连字符，替换其他字符
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._-")
-    if not cleaned:
-        raise ValueError("invalid plugin name")
-    return cleaned[:max_length]
 
 
 def _cause_chain(exc: BaseException) -> list[BaseException]:
@@ -198,38 +188,37 @@ class FcatbotApp:
         self._services = ServiceRegistry()
         self._commands = CommandRegistry()
         # 统一身份 / 用户数据（框架级基础设施）：多平台账号 → 一个 uid，
-        # 用户维度数据挂在 uid 上；账号合并由 AccountLink 插件驱动。
-        data_root = Path(
-            dict(self._app_config.get("plugins") or {}).get("data_dir", "data")
-        )
+        # 用户维度数据与权限都挂在 uid 上；账号合并由 AccountLink 插件驱动。
+        plugins_cfg = dict(self._app_config.get("plugins") or {})
+        data_root = Path(plugins_cfg.get("data_dir") or "data")
         self._identity = IdentityRegistry(data_root / "identity.json")
         self._userdata = UserDataStore(data_root / "userdata.json")
         self._services.register(
-            "user.identity", self._identity, provider="__framework__", force=True
+            "user.identity", self._identity, provider=CORE, force=True
         )
-        self._services.register(
-            "user.data", self._userdata, provider="__framework__", force=True
-        )
+        self._services.register("user.data", self._userdata, provider=CORE, force=True)
         self._transports: dict[str, tuple[TransportSpec, Transport]] = (
             self._build_transports()
         )
         self._webui: WebUI | None = None
         self._webui_config = self._build_webui_config()
 
-        self._pm = PluginManager(
-            str(self._config_path),
-            api_version=__api_version__,
-            app_version=__version__,
-            app_id="fcatbot",
-            pre_activate=self._pre_activate,
-        )
-
-        self._integration = IntegrationLayer(
-            self._pm, self._bus, self._services, self._commands
-        )
         self._loader = PluginLoader(self._plugin_dirs)
-        # 启动时发现的插件（插件名 → 插件类）；供前端展示，避免用目录名冒充插件名
-        self._discovered_plugins: dict[str, type] = {}
+        self._plugins = PluginManager(
+            loader=self._loader,
+            bus=self._bus,
+            services=self._services,
+            commands=self._commands,
+            permissions=self._permissions,
+            identity=self._identity,
+            userdata=self._userdata,
+            app_config=self._app_config,
+            data_root=data_root,
+            config_dir=self._config_path.parent,
+            app_version=__version__,
+            transports=self.transports,
+            debug=self._debug,
+        )
         self._admin = AdminCommands(self)
         _console_cfg = self._app_config.get("console") or {}
         self._command_router = CommandRouter(
@@ -243,7 +232,8 @@ class FcatbotApp:
                 or DEFAULT_APP_CONFIG["console"]["allow_without_prefix"]
             ),
         )
-        self._command_token: str | None = None
+        self._command_sub: Subscription | None = None
+        self._identity_sub: Subscription | None = None
 
         self._console: ConsoleApp | None = None
         self._stop_event = asyncio.Event()
@@ -265,31 +255,12 @@ class FcatbotApp:
             return {}
 
     def rescan_plugins(self) -> dict[str, list[str]]:
-        """重新扫描插件目录，只刷新 discovered 缓存，不激活任何插件。
+        """重新扫描插件目录，只刷新发现表，不启用任何插件。
 
-        与启动装配保持同一套发现机制：都是 PluginLoader.discover()。
-        与 PluginManager.rediscover() / discover_plugins() 的区别：
-        - 那两个走 entry points，与本宿主使用的目录扫描不是一回事
-        - 且会连带激活/停用插件，不符合「先发现、用户再决定」的语义
+        Returns:
+            ``{"added": [...], "removed": [...]}``——相对上次扫描新增 / 消失的插件 ID。
         """
-        before = set(self._discovered_plugins.keys())
-
-        plugin_classes = self._loader.discover()
-        self._discovered_plugins = {
-            cls.name: cls for cls in plugin_classes if getattr(cls, "name", None)
-        }
-
-        # 新发现的插件也要落一份默认配置，与 run() 里的做法一致
-        try:
-            self._ensure_plugin_configs(plugin_classes)
-        except Exception:
-            log.exception("重扫描后生成默认配置失败")
-
-        after = set(self._discovered_plugins.keys())
-        return {
-            "added": sorted(after - before),
-            "removed": sorted(before - after),
-        }
+        return self._plugins.rescan()
 
     def _ensure_app_config(self) -> None:
         """配置文件缺失时落一份带默认值的 ``config/app.yaml``。
@@ -546,54 +517,62 @@ class FcatbotApp:
         log.warning("未知连接件 mode '%s'，已跳过", mode)
         return None
 
-    async def _track_identity(self, event) -> None:
-        """消息事件 → 统一身份登记（低优先级、永不抛出）。"""
+    async def _track_identity(self, event: Event) -> None:
+        """任何平台消息事件都经其翻译器解析出账号并归档到统一身份（低优先级、永不抛出）。"""
         try:
-            translator = self._services.resolve(f"translator.{event.source}")
-            if translator is None:
-                return
-            subject = translator.permission_subject(event)
-            if not subject:
-                return
-            context = translator.permission_context(event) or {}
-            platform = context.get("platform") or event.source
-            nickname = getattr(event.data, "user_name", "") or ""
-            self._identity.ensure(str(platform), str(subject), nickname=str(nickname))
+            resolve_subject(event, self._services, self._identity)
         except Exception:
             log.debug("身份登记失败", exc_info=True)
-
-    def _pre_activate(self, plugin, app_config: dict) -> bool:
-        plugin._bus = self._bus
-        plugin._permissions = self._permissions
-        plugin._services = self._services
-        plugin._transport = self.transport
-        plugin._transports = self.transports
-        plugin._transport_platforms = {
-            name: spec.platform for name, spec in self.transport_specs.items()
-        }
-        opts = dict(app_config.get("plugins") or {})
-        plugin._data_dir = (
-            Path(opts.get("data_dir", "data")) / "plugins" / safe_name(plugin.name)
-        )
-        plugin._config_file = (
-            self._config_path.parent / "plugins" / f"{plugin.name}.yaml"
-        )
-        plugin._debug = self._debug
-        plugin._identity = self._identity
-        plugin._userdata = self._userdata
-        self._services.register_from_plugin(plugin)
-        return True
 
     # ==================== 只读属性 ====================
 
     @property
-    def discovered_plugins(self) -> dict[str, type]:
-        """启动时发现的插件（插件名 → 插件类）。
+    def plugins(self) -> PluginManager:
+        """插件管理器（发现 / 启停 / 重载 / 配置）。"""
+        return self._plugins
 
-        注意: 插件名取自插件类声明的 ``name``，与插件**目录名**无关
-        （如 ``plugins/adapter/`` 的插件 name 为 ``"NapcatAdapter"``）。
+    @property
+    def discovered_plugins(self) -> dict[str, type]:
+        """已发现的插件（插件 ID → 插件类）。
+
+        插件 ID 取自插件类声明的 ``name``，与插件**目录名**无关。
         """
-        return dict(self._discovered_plugins)
+        return self._plugins.discovered
+
+    @property
+    def bus(self) -> EventBus:
+        """事件总线。"""
+        return self._bus
+
+    @property
+    def services(self) -> ServiceRegistry:
+        """服务注册表。"""
+        return self._services
+
+    @property
+    def commands(self) -> CommandRegistry:
+        """命令注册表。"""
+        return self._commands
+
+    @property
+    def permissions(self) -> PermissionService:
+        """权限服务。"""
+        return self._permissions
+
+    @property
+    def identity(self) -> IdentityRegistry:
+        """统一身份注册表（框架级；插件侧请用 ``FcatbotPlugin.identity``）。"""
+        return self._identity
+
+    @property
+    def userdata(self) -> UserDataStore:
+        """用户数据仓库（框架级；插件侧请用 ``FcatbotPlugin.userdata``）。"""
+        return self._userdata
+
+    @property
+    def config_path(self) -> Path:
+        """应用配置文件路径。"""
+        return self._config_path
 
     @property
     def transport(self) -> Transport | None:
@@ -619,181 +598,67 @@ class FcatbotApp:
         """全部已启用的连接件描述（实例名 → :class:`TransportSpec`）。"""
         return {name: spec for name, (spec, _) in self._transports.items()}
 
-    # ==================== 运行时启用 / 停用 ====================
+    # ==================== 运行时启用 / 停用 / 重载 ====================
     #
-    # 前端（WebUI）与命令统一走这两个入口，**不要**直接调 PluginForge 的
-    # activate_plugin / deactivate_plugin:
-    # - pluginforge 只切自己的生命周期与 pluggy 钩子，不碰内核的事件订阅 /
-    #   命令注册 / 服务注册（停用后会残留资源）；
-    # - 对启动时未加载（未在 plugins.enabled 内 / 后来才发现）的插件，
-    #   activate_plugin 找不到实例，只会打一条 warning 而不报错。
-    #
-    # 并发保护：WebUI 按钮 / 命令行可能并发触发同名启用/停用/重载。
-    # 所有对外入口统一串行化，避免 PluginForge 收到重复的 register/unregister。
+    # 前端（WebUI）与命令统一走这三个入口。所有入口串行化，避免按钮与命令行
+    # 并发触发同名操作时管理器收到交错的生命周期。
 
     def _get_runtime_lock(self) -> asyncio.Lock:
-        """延迟创建运行时锁。
-
-        ``asyncio.Lock`` 必须在运行中的事件循环里创建（避免在 Python 3.10/3.11
-        上绑定到错误的循环）。首次调用时创建即可。
-        """
+        """延迟创建运行时锁（``asyncio.Lock`` 需在运行中的事件循环内创建）。"""
         if self._runtime_lock is None:
             self._runtime_lock = asyncio.Lock()
         return self._runtime_lock
 
-    def _active_plugin(self, name: str):
-        """按插件名（类属性 ``name``，非目录名）查找当前活跃实例。"""
-        for plugin in self._pm.get_active_plugins():
-            if plugin.name == name:
-                return plugin
-        return None
-
     async def enable_plugin(self, name: str) -> tuple[bool, str]:
-        """运行时启用插件（并发安全）。参见 :meth:`_enable_plugin_locked`。"""
+        """运行时启用插件。参见 :meth:`fcatbot.kernel.manager.PluginManager.enable`。"""
         async with self._get_runtime_lock():
-            return await self._enable_plugin_locked(name)
+            return await self._plugins.enable(name)
 
-    async def disable_plugin(self, name: str) -> tuple[bool, str]:
-        """运行时停用插件（并发安全）。参见 :meth:`_disable_plugin_locked`。"""
+    async def disable_plugin(
+        self, name: str, *, force: bool = False
+    ) -> tuple[bool, str]:
+        """运行时停用插件。参见 :meth:`fcatbot.kernel.manager.PluginManager.disable`。"""
         async with self._get_runtime_lock():
-            return await self._disable_plugin_locked(name)
+            return await self._plugins.disable(name, force=force)
 
     async def reload_plugin(self, name: str) -> tuple[bool, str]:
-        """运行时热重载插件（并发安全）。参见 :meth:`_reload_plugin_locked`。"""
+        """运行时热重载插件。参见 :meth:`fcatbot.kernel.manager.PluginManager.reload`。"""
         async with self._get_runtime_lock():
-            return await self._reload_plugin_locked(name)
+            return await self._plugins.reload(name)
 
-    async def _enable_plugin_locked(self, name: str) -> tuple[bool, str]:
-        """运行时启用插件: ``init → activate``（PluginForge）+ ``on_load → 装配 → on_enable``。
+    async def reload_config(self) -> list[str]:
+        """重新读取 ``config/app.yaml`` 与所有启用中插件的配置。
 
-        与启动装配序列一致；插件类取自 :attr:`discovered_plugins`（启动时发现，
-        键为插件类声明的 ``name``）。每次启用都实例化**全新对象**，避免复用上次
-        停用后残留的实例状态。
+        插件配置有变化时调用其 ``on_config_changed``。
 
         Returns:
-            ``(ok, message)``；``ok=False`` 时 ``message`` 可直接展示给用户。
+            配置校验失败或 ``on_config_changed`` 抛出异常的插件 ID。
         """
-        if self._active_plugin(name) is not None:
-            return True, f"插件 {name} 已处于启用状态"
+        async with self._get_runtime_lock():
+            self._app_config = self._load_app_config()
+            await self._plugins.refresh_app_config(self._app_config)
+            failed: list[str] = []
+            for plugin in self._plugins.enabled():
+                ok, _message = await self._plugins.reload_config(plugin.name)
+                if not ok:
+                    failed.append(plugin.name)
+            return failed
 
-        cls = self._discovered_plugins.get(name)
-        if cls is None:
-            known = "、".join(sorted(self._discovered_plugins)) or "（无）"
-            return False, f"未发现插件 '{name}'（注意插件名 ≠ 目录名）；已发现: {known}"
-
-        plugin = cls()
-        try:
-            # init → pre_activate（注入依赖 + 注册服务）→ pluggy 注册 → activate
-            self._pm.register_plugin(plugin)
-        except Exception as exc:
-            log.exception("启用插件 '%s' 失败", name)
-            return False, f"启用失败: {exc}"
-
-        if self._active_plugin(name) is None:
-            reason = self._pm.get_load_errors().get(name) or "激活未完成"
-            log.warning("插件 '%s' 激活失败: %s", name, reason)
-            return False, f"启用失败: {reason}"
-
-        try:
-            await self._integration.enable(plugin)
-        except Exception as exc:
-            log.exception("装配插件 '%s' 失败", name)
-            return False, f"已激活，但事件/命令装配失败: {exc}"
-
-        log.info("插件 '%s' 已运行时启用", name)
-        return True, f"插件 {name} 已启用"
-
-    async def _disable_plugin_locked(self, name: str) -> tuple[bool, str]:
-        """运行时停用插件: ``on_disable → 取消任务 → 拆卸 → on_unload`` + PluginForge 反注册。
-
-        「拆卸」会退订该插件的全部事件订阅、注销其命令与服务，
-        因此停用后不残留任何运行资源。
-
-        Returns:
-            ``(ok, message)``；``ok=False`` 时 ``message`` 可直接展示给用户。
-        """
-        plugin = self._active_plugin(name)
-        if plugin is None:
-            if (
-                self._pm.get_plugin(name) is None
-                and name not in self._discovered_plugins
-            ):
-                return False, f"未发现插件 '{name}'"
-            return True, f"插件 {name} 未在运行，无需停用"
-
-        try:
-            await self._integration.disable(plugin)
-        except Exception as exc:
-            log.exception("停用插件 '%s' 失败", name)
-            return False, f"停用失败: {exc}"
-
-        try:
-            self._pm.deactivate_plugin(name)
-        except Exception as exc:
-            log.exception("deactivate_plugin('%s') 失败", name)
-            return False, f"已拆卸，但反注册失败: {exc}"
-
-        log.info("插件 '%s' 已运行时停用", name)
-        return True, f"插件 {name} 已停用（事件/命令/服务已注销）"
-
-    async def _reload_plugin_locked(self, name: str) -> tuple[bool, str]:
-        """运行时热重载插件: ``disable`` → PluginForge 重新导入/实例化 → ``enable``。
-
-        必须先走 :meth:`disable_plugin` 的拆卸: PluginForge 的 ``reload_plugin``
-        只重建插件实例，内核里的事件订阅 / 命令仍指向**旧实例**的绑定方法，
-        不拆卸就会出现「重载后旧代码仍在响应」的残留。
-
-        内部直接调用集成层的 ``disable`` / ``enable``，避免与外层锁重入。
-
-        Returns:
-            ``(ok, message)``；``ok=False`` 时 ``message`` 可直接展示给用户。
-        """
-        plugin = self._active_plugin(name)
-        if plugin is None:
-            return False, f"插件 {name} 未在运行，无法重载（请先启用）"
-
-        reload_fn = getattr(self._pm, "reload_plugin", None)
-        if not callable(reload_fn):
-            return False, "PluginForge 不支持 reload_plugin"
-
-        try:
-            await self._integration.disable(plugin)
-        except Exception as exc:
-            log.exception("重载前停用 '%s' 失败", name)
-            return False, f"停用失败: {exc}"
-
-        try:
-            result = reload_fn(name)
-            if inspect.isawaitable(result):
-                result = await result
-        except Exception as exc:
-            log.exception("reload_plugin('%s') 失败", name)
-            return False, f"重载失败（插件已停止）: {exc}"
-        if result is False:
-            reason = self._pm.get_load_errors().get(name, "未知原因")
-            return False, f"重载失败（插件已停止）: {reason}"
-
-        new_plugin = self._active_plugin(name)
-        if new_plugin is None:
-            reason = self._pm.get_load_errors().get(name, "未知原因")
-            return False, f"重载后未激活（插件已停止）: {reason}"
-
-        try:
-            await self._integration.enable(new_plugin)
-        except Exception as exc:
-            log.exception("重载后装配 '%s' 失败", name)
-            return False, f"已重载，但事件/命令装配失败: {exc}"
-
-        log.info("插件 '%s' 已重载", name)
-        return True, f"插件 {name} 已重载"
+    async def reload_plugin_config(self, name: str) -> tuple[bool, str]:
+        """重新读取单个启用中插件的配置（WebUI 保存配置后调用）。"""
+        async with self._get_runtime_lock():
+            return await self._plugins.reload_config(name)
 
     # ==================== 启动 / 停止 ====================
 
-    async def run(self) -> None:
+    async def start(self) -> None:
+        """启动宿主：总线 → 内置命令 → 身份登记 → 发现并启用插件 → 连接件 → WebUI。
+
+        ``run()`` = ``start()`` + 等待停止信号 + ``stop()``。无头场景（测试、嵌入）
+        直接 ``await app.start()`` 即可，不需要控制台。
+        """
         log.info("Fcatbot starting ...")
         for plugin_dir in self._plugin_dirs:
-            if not plugin_dir:
-                continue
             path = Path(plugin_dir)
             try:
                 path.mkdir(parents=True, exist_ok=True)
@@ -803,137 +668,158 @@ class FcatbotApp:
 
         self._bus.start()
         self._admin.register()
-        command_subscription = self._bus.subscribe(
+        # 控制台命令事件（前缀命令）与统一身份被动登记。
+        self._command_sub = self._bus.subscribe(
             "console.command", self._dispatch_console_command, priority=100
         )
-        self._command_token = command_subscription.token
-        # 统一身份被动登记：任何平台的消息事件都经其翻译器解析出主体并建档
-        # （chat.* 事件由 translator.chat 给出 platform；平台原生事件用 event.source）
-        identity_subscription = self._bus.subscribe(
+        self._identity_sub = self._bus.subscribe(
             "*.message.*", self._track_identity, priority=5
         )
-        self._identity_token = identity_subscription.token
-        self._console = ConsoleApp(
-            self._bus,
-            self._request_shutdown,
-            commands=self._commands,
-        )
-        console_task = asyncio.create_task(self._console.run(), name="console")
 
-        # 语义变更：ws_ready 从"transport 已就绪"改为"允许连接件建立连接"。
-        # 每个连接件任务会在自己协程里先 await 这个 event，再启动连接，
-        # 从而保证连接晚于 integration.start_all()。
-        self.ws_ready = asyncio.Event()
-        transport_tasks = [
-            asyncio.create_task(
-                self._run_transport(name, transport),
-                name=f"transport:{name}",
-            )
-            for name, transport in self.transports.items()
-        ]
-
-        # ---- 插件发现 ----
-        plugin_classes = self._loader.discover()
-        # 把 loader 记录的失败打到控制台/日志，不要让错误"只存在于对象属性里"
+        # ---- 插件发现与启用 ----
+        self._plugins.discover()
         if self._loader.last_result and self._loader.last_result.errors:
             for err in self._loader.last_result.errors:
                 log.error("%s", describe_error(err))
-            if not plugin_classes:
+            if not self._plugins.discovered:
                 log.error(
                     "所有插件都加载失败，宿主将以无插件状态继续运行；"
                     "请检查上面的错误日志"
                 )
-
-        self._discovered_plugins = {
-            cls.name: cls for cls in plugin_classes if getattr(cls, "name", None)
-        }
-        if plugin_classes:
-            try:
-                self._ensure_plugin_configs(plugin_classes)
-                result = self._pm.register_plugins(plugin_classes)
-                log.info("Activated: %s", getattr(result, "activated", "?"))
-                # 装配期错误（依赖缺失 / init 失败 / activate 失败）逐条给出可行动的说明
-                for perr in getattr(result, "errors", None) or []:
-                    log.error(
-                        "插件装配失败: [%s] %s", getattr(perr, "phase", "?"), perr
-                    )
-                    cause = getattr(perr, "cause", None)
-                    if cause is not None and cause is not perr:
-                        log.error("%s", describe_error(cause))
-            except Exception:
-                log.exception("register_plugins failed")
-                raise
-        else:
+        if not self._plugins.discovered:
             log.warning("No plugins discovered in %s", self._plugin_dirs)
 
-        # 异步生命周期: on_load → 装配（订阅/命令）→ on_enable
         try:
-            await asyncio.wait_for(self._integration.start_all(), timeout=30)
+            await asyncio.wait_for(self._plugins.start_enabled(), timeout=30)
         except TimeoutError:
-            log.error("插件装配超过 30s 未完成，继续启动（可能部分插件未装配）")
-
-        # 此时适配器插件已订阅 raw.*，可以安全放行 transport 建立连接了
-        self.ws_ready.set()
+            log.error("插件启用超过 30s 未完成，继续启动（可能部分插件未启用）")
 
         log.info(
-            "Registered services: %s",
-            [s.name for s in self._services.list_services()],
+            "Registered services: %s", [s.name for s in self._services.list_services()]
         )
         log.info(
-            "Registered commands: %s",
-            [s.name for s in self._commands.all_roots()],
+            "Registered commands: %s", [s.name for s in self._commands.all_roots()]
         )
 
+        # ---- 连接件：此时适配器插件已订阅 raw.*，可以安全建立连接 ----
+        self._transport_tasks = [
+            asyncio.create_task(
+                self._run_transport(name, transport), name=f"transport:{name}"
+            )
+            for name, transport in self.transports.items()
+        ]
+
+        if self._webui_config.get("enabled"):
+            await self._start_webui()
+        log.info("Fcatbot started. Type 'help' for available commands.")
+
+    async def run(self) -> None:
+        """启动宿主、运行控制台直到停止信号，然后停止。CLI 入口调用此方法。"""
+        self._console = ConsoleApp(
+            self._bus, self._request_shutdown, commands=self._commands
+        )
+        console_task: asyncio.Task | None = asyncio.create_task(
+            self._console.run(), name="console"
+        )
+        self._transport_tasks = []
         try:
-            if self._webui_config.get("enabled"):
-                await self._start_webui()
-
-            log.info("Fcatbot started. Type 'help' for available commands.")
+            await self.start()
             await self._stop_event.wait()
         finally:
-            self._console.stop()
-            # 连接件由各自的 _run_transport 任务在取消时停止；
-            # _cleanup() 还会再兜底停止一次（stop() 幂等且并发安全）。
-            try:
-                await asyncio.wait_for(console_task, timeout=5)
-            except TimeoutError:
-                log.warning("控制台未能优雅退出，强制取消")
-                console_task.cancel()
+            if self._console is not None:
+                self._console.stop()
+            if console_task is not None:
                 try:
-                    await console_task
+                    await asyncio.wait_for(console_task, timeout=5)
+                except TimeoutError:
+                    log.warning("控制台未能优雅退出，强制取消")
+                    console_task.cancel()
+                    try:
+                        await console_task
+                    except asyncio.CancelledError:
+                        pass
                 except asyncio.CancelledError:
                     pass
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                log.exception("Console task cleanup failed")
+                except Exception:
+                    log.exception("Console task cleanup failed")
+            await self.stop()
 
-            for task in transport_tasks:
-                task.cancel()
-            if transport_tasks:
-                results = await asyncio.gather(*transport_tasks, return_exceptions=True)
-                for name, result in zip(self.transports, results):
-                    if isinstance(result, Exception) and not isinstance(
-                        result, asyncio.CancelledError
-                    ):
-                        log.exception("连接件任务退出异常: %s", name, exc_info=result)
-            await self._cleanup()
+    async def stop(self) -> None:
+        """停止宿主：WebUI → 内置命令 → 插件（逆序）→ 连接件 → 总线 → 身份落盘。
+
+        幂等；每一步的异常都被隔离记录。``run()`` 结束时自动调用。
+        """
+        if self._cleaned:
+            return
+        self._cleaned = True
+        log.info("Cleaning up ...")
+
+        if self._webui is not None:
+            try:
+                await self._webui.stop()
+            except Exception:
+                log.exception("webui.stop failed")
+            self._webui = None
+
+        for sub in (self._command_sub, self._identity_sub):
+            if sub is not None:
+                self._bus.unsubscribe(sub)
+        self._command_sub = None
+        self._identity_sub = None
+
+        try:
+            self._admin.unregister()
+        except Exception:
+            log.exception("admin.unregister failed")
+
+        try:
+            await self._plugins.stop_all()
+        except Exception:
+            log.exception("stop_all failed")
+
+        for task in getattr(self, "_transport_tasks", ()):
+            task.cancel()
+        tasks = list(getattr(self, "_transport_tasks", ()))
+        if tasks:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for name, result in zip(self.transports, results):
+                if isinstance(result, Exception):
+                    log.error("连接件任务退出异常: %s", name, exc_info=result)
+        self._transport_tasks = []
+        for name, (_, transport) in self._transports.items():
+            try:
+                await transport.stop()
+            except Exception:
+                log.exception("连接件 %r 停止失败", name)
+        self._transports = {}
+
+        try:
+            await self._bus.close()
+        except Exception:
+            log.exception("bus.close failed")
+
+        # 统一身份 / 用户数据落盘（登记是增量的，这里兜底刷盘）
+        try:
+            self._identity.save()
+            self._userdata.save()
+        except Exception:
+            log.exception("identity/userdata save failed")
+
+        log.info("Cleanup complete")
 
     async def _start_webui(self) -> None:
         """启动 WebUI（可选）。
 
-        - 找宿主日志的 console handler 作为 WebUI 日志模板；找不到就传 None，
-          由 WebUI 自造一个默认 formatter（修复了原先 ``next(...)`` 在无
-          StreamHandler 环境下抛 ``StopIteration`` 的问题）。
+        - 找宿主日志的 console handler 作为 WebUI 日志模板；找不到就传 ``None``，
+          由 WebUI 自造一个默认 formatter；
         - 任何失败只记录日志，不影响主流程；``self._webui`` 会保持 ``None``。
         """
-        # 尝试找一个 StreamHandler 作为日志格式模板（不是必须的）
         console_handler: logging.Handler | None = None
-        for h in logging.getLogger().handlers:
-            if isinstance(h, logging.StreamHandler) and not isinstance(
-                h, logging.FileHandler
+        for handler in logging.getLogger().handlers:
+            if isinstance(handler, logging.StreamHandler) and not isinstance(
+                handler, logging.FileHandler
             ):
-                console_handler = h
+                console_handler = handler
                 break
 
         try:
@@ -949,11 +835,10 @@ class FcatbotApp:
                 log_handler=console_handler,
                 access_log_level=logging.WARN,
             )
-            # 在 WebUI 启动**前**打印（可能自动生成的）访问密码到本地可信控制台。
-            # 必须走 console_print 直写终端而非 logging: WebUI 的日志处理器会把
+            # 在 WebUI 启动**之前**打印（可能自动生成的）访问密码到本地可信控制台。
+            # 必须走 console_print 直写终端而非 logging：WebUI 的日志处理器会把
             # 日志广播给所有 WebSocket 客户端，密码进入日志即等于泄露。
             self._webui.report_access_password()
-
             await self._webui.start()
         except Exception:
             log.exception("WebUI 启动失败")
@@ -963,13 +848,18 @@ class FcatbotApp:
         self._stop_event.set()
 
     async def _dispatch_console_command(self, event: Event) -> None:
+        # 命令来源的权限主体与插件侧 has_permission_for 保持一致：能经翻译器解析出
+        # 账号的事件用统一 uid；解析不出（控制台 / 无翻译器）时退回 metadata 里的 user_id。
+        user_id = event.metadata.get("user_id")
+        try:
+            resolved = resolve_subject(event, self._services, self._identity)
+        except Exception:
+            resolved = None
+        if resolved is not None:
+            user_id = resolved[0]
         context = CommandContext(
             source=str(event.source or ""),
-            user_id=(
-                str(event.metadata["user_id"])
-                if event.metadata.get("user_id") is not None
-                else None
-            ),
+            user_id=str(user_id) if user_id is not None else None,
             group_id=(
                 str(event.metadata["group_id"])
                 if event.metadata.get("group_id") is not None
@@ -991,104 +881,12 @@ class FcatbotApp:
             return False
         return await self._permissions.has_permission(context.user_id, node)
 
-    def _ensure_plugin_configs(self, plugin_classes: list[type]) -> None:
-        """为每个插件创建默认配置文件（如果不存在）。
-
-        在 PluginForge.register_plugins() 之前调用，
-        确保 PluginForge 读到的是包含默认值的文件。
-        """
-        config_dir = self._config_path.parent / "plugins"
-        config_dir.mkdir(parents=True, exist_ok=True)
-
-        for cls in plugin_classes:
-            name = getattr(cls, "name", None)
-            default = getattr(cls, "default_config", None)
-            if not name or not default:
-                continue
-
-            path = config_dir / f"{name}.yaml"
-            if path.exists():
-                log.debug("Plugin config exists: %s", path)
-                continue
-
-            try:
-                with open(path, "w", encoding="utf-8") as f:
-                    yaml.dump(default, f, allow_unicode=True, sort_keys=False)
-                log.info("Created default config: %s", path)
-            except Exception:
-                log.exception("Failed to create default config for '%s'", name)
-
-    async def _cleanup(self) -> None:
-        if self._cleaned:
-            return
-        self._cleaned = True
-        log.info("Cleaning up ...")
-
-        if self._webui is not None:
-            try:
-                await self._webui.stop()
-            except Exception:
-                log.exception("webui.stop failed")
-            self._webui = None
-
-        if self._command_token is not None:
-            self._bus.unsubscribe(self._command_token)
-            self._command_token = None
-
-        identity_token = getattr(self, "_identity_token", None)
-        if identity_token is not None:
-            self._bus.unsubscribe(identity_token)
-            self._identity_token = None
-
-        try:
-            self._admin.unregister()
-        except Exception:
-            log.exception("admin.unregister failed")
-
-        try:
-            await self._integration.stop_all()
-        except Exception:
-            log.exception("stop_all failed")
-
-        for name, (_, transport) in self._transports.items():
-            try:
-                await transport.stop()
-            except Exception:
-                log.exception("连接件 '%s' 停止失败", name)
-        self._transports = {}
-
-        try:
-            self._pm.deactivate_all()
-        except Exception:
-            log.exception("deactivate_all failed")
-
-        try:
-            await self._bus.close()
-        except Exception:
-            log.exception("bus.close failed")
-
-        # 统一身份 / 用户数据落盘（登记是增量的，这里兜底刷盘）
-        try:
-            self._identity.save()
-            self._userdata.save()
-        except Exception:
-            log.exception("identity/userdata save failed")
-
-        log.info("Cleanup complete")
-
     async def _run_transport(self, name: str, transport: Transport) -> None:
-        """驱动**单个**连接件实例: 等到放行后启动，直到停止信号。
+        """驱动**单个**连接件实例直到停止信号。
 
-        - 先 ``await self.ws_ready``（若存在）：由 ``run()`` 在
-        ``integration.start_all()`` 之后 set，保证适配器插件已订阅 ``raw.*``，
-        不会丢首帧；
-        - 启动失败 / 异常只影响本实例（异常被隔离记录），不拖垮其他实例；
-        - 无论正常退出还是异常，``finally`` 都会尝试 ``stop()``。
+        启动失败 / 运行异常只影响本实例（被隔离记录），不拖垮其他实例；
+        无论正常退出还是异常，``finally`` 都会 ``stop()``（幂等）。
         """
-        ws_ready = getattr(self, "ws_ready", None)
-        if ws_ready is not None:
-            await ws_ready.wait()
-
         try:
             await transport.start()
             log.info("连接件 '%s' 已启动: %s", name, transport)
@@ -1106,31 +904,6 @@ class FcatbotApp:
                 log.exception("连接件 '%s' 停止失败", name)
             else:
                 log.info("连接件 '%s' 已停止: %s", name, transport)
-
-    async def _ws_loop(self) -> None:
-        """兼容入口: 并发驱动**全部**连接件实例。
-
-        ``run()`` 已改为按实例分别创建任务（:meth:`_run_transport`），此方法保留
-        给旧调用方 / 测试使用: 无连接件时直接返回，否则并发运行直到停止。
-        """
-        transports = self.transports
-        if not transports:
-            log.info("未配置连接件（transport.connections 为空），连接后端未启动")
-            return
-
-        tasks = [
-            asyncio.create_task(
-                self._run_transport(name, transport),
-                name=f"transport:{name}",
-            )
-            for name, transport in transports.items()
-        ]
-        try:
-            await asyncio.gather(*tasks)
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 # ==================== CLI ====================

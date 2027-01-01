@@ -22,7 +22,6 @@ help 渲染特性:
 
 from __future__ import annotations
 
-import inspect
 import logging
 
 from fcatbot.frontend.term import pad_end, terminal_size, truncate
@@ -35,12 +34,14 @@ from fcatbot.kernel.commands import (
     console_command,
     scan_plugin_commands,
 )
+from fcatbot.kernel.ids import CORE
 from fcatbot.lp_commands import LuckPermsCommands
 from fcatbot.utils import Color
 
 log = logging.getLogger("fcatbot.admin")
 
-FRAMEWORK_PLUGIN = "Core"
+#: 内置命令所属的"插件 ID"（框架自身的保留 ID）。
+FRAMEWORK_PLUGIN = CORE
 
 
 # 渲染常量
@@ -269,6 +270,16 @@ def _render_plugin_row(
     return f"  {Color.Gray}{Out.UNK}{Color.Reset} {name}"
 
 
+def _status_text(status) -> str:
+    from fcatbot.kernel.manager import PluginStatus
+
+    return {
+        PluginStatus.ENABLED: Out.ok("启用中"),
+        PluginStatus.DISCOVERED: Out.idle("未启用"),
+        PluginStatus.FAILED: Out.err("失败"),
+    }.get(status, Out.unknown(str(status)))
+
+
 def _health_marker(status: str) -> str:
     """健康状态 → 标签符号。"""
     s = str(status).lower()
@@ -311,7 +322,7 @@ class AdminCommands:
     def _plugin_names(self, args: list[str], *, enabled: bool) -> list[str]:
         if args:
             return []
-        active = {plugin.name for plugin in self._app._pm.get_active_plugins()}
+        active = {plugin.name for plugin in self._app.plugins.enabled()}
         return sorted(
             name for name in self._app.discovered_plugins if (name in active) is enabled
         )
@@ -560,47 +571,21 @@ class AdminCommands:
 
     # ==================== 插件扫描 ====================
 
-    def _resolve_rescan(self):
-        """查找宿主可用的「只重扫描、不激活」接口。
-
-        与 WebUI 后端保持一致: 只认 FcatbotApp 上的专用方法，
-        刻意不 fallback 到 PluginManager.discover_plugins / rediscover
-        （那两个会连带激活插件，不符合「先发现、用户再决定」的语义）。
-        """
-        for attr in ("rescan_plugins", "scan_plugins"):
-            fn = getattr(self._app, attr, None)
-            if callable(fn):
-                return fn
-        return None
-
     @console_command(
         "scan",
-        help="重新扫描 entry points，发现新安装的插件（不激活）",
+        help="重新扫描插件目录，发现新增 / 移除的插件（不启用）",
         usage="scan",
         aliases=["rescan", "discover"],
     )
-    async def _cmd_scan(self, args: list[str]) -> str:
-        rescan = self._resolve_rescan()
-        if rescan is None:
-            return Out.err(
-                "宿主未提供重扫描接口。请在 FcatbotApp 上实现 rescan_plugins()。"
-            )
+    def _cmd_scan(self, args: list[str]) -> str:
         try:
-            result = rescan()
-            if inspect.isawaitable(result):
-                result = await result
+            result = self._app.rescan_plugins()
         except Exception as exc:
             log.exception("scan failed")
             return Out.err(f"重扫描失败: {exc}")
 
-        if isinstance(result, dict):
-            added = list(result.get("added", []))
-            removed = list(result.get("removed", []))
-        elif isinstance(result, (list, tuple, set)):
-            added, removed = list(result), []
-        else:
-            added, removed = [], []
-
+        added = list(result.get("added", []))
+        removed = list(result.get("removed", []))
         total = len(self._app.discovered_plugins)
         lines = Out.block("重扫描", f"共 {total} 个")
         if added:
@@ -669,9 +654,9 @@ class AdminCommands:
             return Out.err(f"未知参数: {' '.join(unknown)}")
 
         show_all = bool(opts.get("all"))
-        active = {p.name: p for p in self._app._pm.get_active_plugins()}
+        active = {p.name: p for p in self._app.plugins.enabled()}
         discovered = self._app.discovered_plugins
-        errors = self._app._pm.get_load_errors()
+        errors = self._app.plugins.errors()
 
         if show_all:
             names = sorted(set(active) | set(discovered) | set(errors))
@@ -705,65 +690,29 @@ class AdminCommands:
         if not args:
             return Out.hint("用法: info <name>")
         name = args[0]
-        inspect_fn = getattr(self._app._pm, "inspect_plugin", None)
-        if not callable(inspect_fn):
-            return Out.err("PluginForge 不支持 inspect_plugin")
-        try:
-            info = inspect_fn(name)
-        except Exception as exc:
-            log.exception("inspect_plugin failed: %s", name)
-            return Out.err(f"查询失败: {exc}")
+        info = self._app.plugins.info(name)
         if info is None:
             return Out.err(f"未知插件: {name}")
 
         lines = [f"  {Out.title(info.name)}"]
-        lines.append(Out.kv("版本", str(info.version or "-")))
-        if getattr(info, "target_application", None):
-            lines.append(Out.kv("目标应用", str(info.target_application)))
-        if getattr(info, "min_app_version", None):
-            lines.append(Out.kv("最低宿主", str(info.min_app_version)))
-
-        state = getattr(info, "state", None)
-        if state is not None:
-            marks = []
-            if getattr(state, "activated", False):
-                marks.append(Out.ok("活跃"))
-            if getattr(state, "discovered", False):
-                marks.append(Out.idle("已发现"))
-            reason = getattr(state, "filter_reason", None)
-            if reason:
-                marks.append(Out.warn(f"过滤={reason}"))
-            lines.append(Out.kv("状态", " · ".join(marks) or "-"))
-            activated_at = getattr(state, "activated_at", None)
-            if activated_at:
-                lines.append(Out.kv("激活于", str(activated_at)))
-            load_error = getattr(state, "load_error", None)
-            if load_error is not None:
-                msg = getattr(load_error, "user_facing_message", str(load_error))
-                lines.append(Out.kv("错误", msg))
-
-        if getattr(info, "dependencies", None):
+        lines.append(Out.kv("版本", info.version))
+        if info.author:
+            lines.append(Out.kv("作者", info.author))
+        if info.description:
+            lines.append(Out.kv("说明", info.description))
+        lines.append(Out.kv("状态", _status_text(info.status)))
+        lines.append(Out.kv("配置启用", "是" if info.enabled_in_config else "否"))
+        if info.error:
+            lines.append(Out.kv("错误", info.error))
+        if info.dependencies:
             lines.append(Out.kv("依赖", ", ".join(info.dependencies)))
-        if getattr(info, "hooks", None):
-            lines.append(Out.kv("钩子", ", ".join(info.hooks)))
-        if getattr(info, "routes", None):
-            lines.append(Out.kv("路由", ", ".join(info.routes)))
-        if getattr(info, "health", None):
-            h = info.health
-            if isinstance(h, dict):
-                status = h.get("status", "unknown")
-                extra = {k: v for k, v in h.items() if k != "status"}
-                tail = f"  {Out.dim(str(extra))}" if extra else ""
-                lines.append(Out.kv("健康", f"{status}{tail}"))
-            else:
-                lines.append(Out.kv("健康", str(h)))
+        if info.source:
+            lines.append(Out.kv("来源", str(info.source)))
         return "\n".join(lines)
 
-    # ==================== 加载错误 ====================
-
-    @console_command("errors", help="列出插件加载/激活错误")
+    @console_command("errors", help="列出插件加载/启用错误")
     def _cmd_errors(self, args: list[str]) -> str:
-        errors = self._app._pm.get_load_errors()
+        errors = self._app.plugins.errors()
         if not errors:
             return Out.ok("无加载错误")
         lines = Out.block("加载错误", f"共 {len(errors)} 个")
@@ -775,14 +724,11 @@ class AdminCommands:
 
     @console_command("status", help="框架总体状态")
     def _cmd_status(self, args: list[str]) -> str:
-        active = self._app._pm.get_active_plugins()
+        active = self._app.plugins.enabled()
         discovered = self._app.discovered_plugins
-        try:
-            services = self._app._services.list_services()
-        except Exception:
-            services = []
-        errors = self._app._pm.get_load_errors()
-        commands = self._app._commands.all_roots()
+        services = self._app.services.list_services()
+        errors = self._app.plugins.errors()
+        commands = self._app.commands.all_roots()
 
         lines = Out.block("框架状态")
         lines.append(Out.kv("活跃插件", str(len(active))))
@@ -827,7 +773,7 @@ class AdminCommands:
         if not args:
             return Out.hint("用法: reload <name>|all")
         targets = (
-            [p.name for p in self._app._pm.get_active_plugins()]
+            [p.name for p in self._app.plugins.enabled()]
             if args[0] == "all"
             else [args[0]]
         )
@@ -842,7 +788,7 @@ class AdminCommands:
 
     @console_command("services", help="列出已注册服务")
     def _cmd_services(self, args: list[str]) -> str:
-        services = self._app._services.list_services()
+        services = self._app.services.list_services()
         if not services:
             return Out.info("无已注册服务")
         lines = Out.block("服务", f"共 {len(services)} 个")
@@ -853,40 +799,34 @@ class AdminCommands:
         return "\n".join(lines)
 
     @console_command("config", help="配置管理", usage="config reload")
-    def _cmd_config(self, args: list[str]) -> str:
+    async def _cmd_config(self, args: list[str]) -> str:
         if not args or args[0] != "reload":
             return Out.hint("用法: config reload")
-        refresh = getattr(self._app._pm, "refresh_config", None)
-        if refresh is None:
-            return Out.err("PluginForge 不支持 refresh_config")
         try:
-            refresh()
-            return Out.ok("配置已刷新")
+            failed = await self._app.reload_config()
         except Exception as exc:
-            log.exception("refresh_config failed")
+            log.exception("reload_config failed")
             return Out.err(f"配置刷新失败: {exc}")
+        if failed:
+            return Out.warn(
+                f"配置已刷新，以下插件处理配置变更失败: {', '.join(failed)}"
+            )
+        return Out.ok("配置已刷新")
 
     @console_command("health", help="查看插件健康状态")
-    def _cmd_health(self, args: list[str]) -> str:
-        plugins = list(self._app._pm.get_active_plugins())
+    async def _cmd_health(self, args: list[str]) -> str:
+        plugins = self._app.plugins.enabled()
         if not plugins:
             return Out.info("无活跃插件")
+        results = await self._app.plugins.health()
         lines = Out.block("插件健康", f"共 {len(plugins)} 个")
         for p in plugins:
-            try:
-                h = p.health()
-                if isinstance(h, dict):
-                    status = h.get("status", "unknown")
-                    others = {k: v for k, v in h.items() if k != "status"}
-                    extra = f"  {Out.dim(str(others))}" if others else ""
-                else:
-                    status, extra = "unknown", ""
-                marker = _health_marker(status)
-                lines.append(f"  {marker} {Out.name(p.name)}  {status}{extra}")
-            except Exception as exc:
-                lines.append(
-                    f"  {Color.Red}{Out.OFF}{Color.Reset} {Out.name(p.name)}  {exc}"
-                )
+            h = results.get(p.name, {"status": "unknown"})
+            status = str(h.get("status", "unknown"))
+            others = {k: v for k, v in h.items() if k != "status"}
+            extra = f"  {Out.dim(str(others))}" if others else ""
+            marker = _health_marker(status)
+            lines.append(f"  {marker} {Out.name(p.name)}  {status}{extra}")
         return "\n".join(lines)
 
     # ==================== 内部 ====================

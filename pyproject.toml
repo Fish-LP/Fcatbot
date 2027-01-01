@@ -11,7 +11,7 @@ build-backend = "hatchling.build"
 [project]
 name = "fcatbot"
 dynamic = ["version"]
-description = "Fcatbot —— 一个可插拔、多平台的聊天机器人框架。"
+description = "Fcatbot —— 可插拔的 asyncio 应用框架：事件总线、插件生命周期、命令、权限、服务与统一身份。"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.13"
 license = "MIT"
@@ -23,8 +23,8 @@ maintainers = [
     { name = "Fish-LP", email = "Fish.zh@outlook.com" },
 ]
 keywords = [
-    "qqbot", "bot", "framework", "plugin",
-    "qq", "onebot", "adapter", "async",
+    "framework", "plugin", "plugin-system", "event-bus", "asyncio",
+    "adapter", "extensible", "application-framework",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -39,7 +39,6 @@ classifiers = [
     "Framework :: AsyncIO",
 ]
 dependencies = [
-    "pluginforge>=0.10.0",
     "luckperms-python>=1.0.6",
     "aiohttp>=3.9",
     "prompt-toolkit>=3.0",
@@ -91,5 +90,7 @@ include = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-addopts = "-ra --strict-markers"
+addopts = "-ra --strict-markers -p no:cacheprovider"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]

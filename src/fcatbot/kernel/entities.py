@@ -3,9 +3,8 @@
 设计依据: ``docs/architecture.md`` §3.3 / §3.4；ADR-0001 依赖规则 2。
 
 - 跨层共享的实体抽象定义在**内核**，适配器插件提供具体实现；
-- 本模块为 **M1 最小骨架**（只定义接口形状与约定），Transport 等适配器基座在 M4 落地；
-- 运行时不依赖 adapter；类型注解对尚未落地的模块使用宽松标注，M2/M4 时收紧
-  （如 ``send_message`` 的 ``MessageChain`` 在 M2 消息模型落地后补全注解）。
+- 本模块只定义接口形状与约定；``send_message`` 的 ``message`` 目前接受 ``str``，
+  消息链模型（``MessageChain``）落地后再收紧注解。
 """
 
 from __future__ import annotations
@@ -38,8 +37,7 @@ class Contact(ABC):
     async def send_message(self, message: Any) -> MessageReceipt:
         """发送消息。
 
-        ``message`` 接受 ``str``（等价纯文本）或 ``MessageChain``
-        （后者在 M2 消息模型落地后生效，届时本注解收紧为 ``str | MessageChain``）。
+        ``message`` 目前接受 ``str``（纯文本）；消息链模型落地后扩展。
         """
 
 

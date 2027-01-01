@@ -211,6 +211,12 @@ class UserDataStore:
             if any(fields for fields in bucket.values())
         )
 
+    def uids_in(self, namespace: str) -> list[str]:
+        """在某命名空间下有字段的 uid 列表（按 uid 排序）。"""
+        return sorted(
+            uid for uid, bucket in self._data.items() if bucket.get(namespace)
+        )
+
     # ---------- 合并方案 ----------
 
     def set_merge_strategy(self, namespace: str, strategy: MergeStrategy) -> None:
@@ -279,10 +285,13 @@ class ScopedUserData:
     - 单字段读写：:meth:`get` / :meth:`set` / :meth:`delete` / :meth:`incr`
     - 整块访问：:meth:`namespace` 返回本命名空间的**真实字段字典**
       （直接修改即生效，改完自行 :meth:`save`）
+    - 遍历自己的用户：:meth:`uids`（本命名空间下有数据的 uid）、
+      :meth:`all`（``{uid: {字段: 值}}``）——排行榜、批量统计用
     - 合并方案：:meth:`set_merge_strategy`
     - 持久化：:meth:`save`
 
-    不暴露 ``migrate / drop / summary / uids`` —— 那些是框架/管理操作。
+    不暴露 ``migrate / drop / summary`` —— 那些是跨命名空间的管理操作，
+    由 AccountLink 这类管理插件经 ``user.data`` 服务取得 :class:`UserDataStore`。
     """
 
     __slots__ = ("_store", "_ns")
@@ -341,6 +350,18 @@ class ScopedUserData:
         full_prefix = f"{self._ns}.{prefix}"
         cut = len(self._ns) + 1
         return sorted(k[cut:] for k in self._store.keys(uid, full_prefix))
+
+    def uids(self) -> list[str]:
+        """在本插件命名空间下**有数据**的 uid 列表（排行榜 / 遍历自己的用户用）。
+
+        只看本命名空间：别的插件为某个 uid 写了数据、而本插件没写过，该 uid
+        不会出现在结果里；本命名空间下字段被删空的 uid 同样不出现。
+        """
+        return self._store.uids_in(self._ns)
+
+    def all(self) -> dict[str, dict[str, Any]]:
+        """``{uid: {字段: 值}}``——本插件命名空间下全部用户的全部字段（拷贝）。"""
+        return {uid: dict(self._store.namespace(uid, self._ns)) for uid in self.uids()}
 
     # ---- 合并方案 / 持久化 ----
 
