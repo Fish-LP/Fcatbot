@@ -134,7 +134,10 @@ def describe_error(err: BaseException) -> str:
     seen: set[str] = set()
     for exc in _cause_chain(err):
         if isinstance(exc, ModuleNotFoundError) and getattr(exc, "name", None):
-            top = exc.name.split(".", 1)[0]
+            if exc.name:
+                top = exc.name.split(".", 1)[0]
+            else:
+                top = "未知模块"
             hint = (
                 f"缺少模块 {exc.name!r}：若是第三方库，先安装它（python -m pip install {top}）；"
                 f"若是你自己的插件包 / 模块，检查目录名与 import 路径是否一致"
