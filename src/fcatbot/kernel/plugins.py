@@ -202,7 +202,10 @@ class FcatbotPlugin:
     # 由宿主注入的裸注册表（框架内部使用；插件请用 identity / userdata 属性）。
     _identity: IdentityRegistry
     _userdata: UserDataStore
-    # 作用域登记表（惰性创建，子类不调用 super().__init__ 也安全）。
+    # 装配状态（框架内部；惰性设置，子类不调 super().__init__ 也安全）。
+    _attached: bool
+    _commands: CommandRegistry | None
+    # 作用域登记表（惰性创建）。
     _tasks: set[asyncio.Task]
     _subscriptions: list[Subscription]
     _cleanups: list[Callable[[], Any]]
@@ -216,7 +219,7 @@ class FcatbotPlugin:
         if self.config_model is not None and "default_config" not in vars(
             self.__class__
         ):
-            self.default_config = defaults_from_model(self.config_model)
+            type(self).default_config = defaults_from_model(self.config_model)
         self._enabled = False
 
     # ---------- 注入属性的访问保护 ----------
