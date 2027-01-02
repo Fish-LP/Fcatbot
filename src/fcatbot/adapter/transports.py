@@ -32,16 +32,17 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Callable, ClassVar
+from typing import Any, Callable, ClassVar, TypeVar
 from urllib.parse import urlparse
 
 import aiohttp
 from aiohttp import web
 
-from fcatbot.kernel.events import EventBus, RawEvent
+from fcatbot.kernel.events import Event, EventBus, RawEvent
 
 LifecycleListener = Callable[..., Any]
 """生命周期回调: 同步或异步（异步将被调度执行）。参数由具体 phase 决定。"""
+T = TypeVar("T", bound=Event[Any])
 
 
 def _dispatch_callbacks(

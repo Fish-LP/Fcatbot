@@ -57,8 +57,6 @@ from pathlib import Path
 from string import Template
 from typing import Iterable
 
-from fcatbot import __version__
-
 __all__ = ["PluginSpec", "ScaffoldError", "create_plugin", "main"]
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]*\Z", re.ASCII | re.IGNORECASE)
@@ -140,8 +138,6 @@ class PluginSpec:
     version: str = "1.0.0"
     mode: str = "package"  # package | single
     prefix: str = ""  # 聊天触发前缀（默认 "!<name>"）
-    # 类属性（非 dataclass 字段）：模板渲染上下文用，跟随当前框架版本。
-    app_version = __version__
 
     def normalized(self) -> "PluginSpec":
         """补齐默认值并校验，返回规范化后的新规格。"""
@@ -173,6 +169,8 @@ class PluginSpec:
 
     def context(self) -> dict[str, str]:
         """模板渲染上下文——与 ``templates/plugin/*.tmpl`` 中的占位符一一对应。"""
+        from fcatbot import __version__
+
         return {
             "name": self.name,
             "class_name": self.class_name,
@@ -180,7 +178,7 @@ class PluginSpec:
             "author": self.author,
             "version": self.version,
             "prefix": self.prefix,
-            "app_version": self.app_version,
+            "app_version": __version__,
         }
 
 

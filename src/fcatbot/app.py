@@ -13,7 +13,7 @@ import asyncio
 import logging
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import yaml
 
@@ -429,7 +429,12 @@ class FcatbotApp:
 
     def _instantiate_transport(self, spec: TransportSpec) -> Transport | None:
         """按 ``spec.mode`` 把 :class:`TransportSpec` 实例化为连接件对象。"""
-        common = {"name": spec.name, "platform": spec.platform}
+
+        class _CommonKwargs(TypedDict):
+            name: str
+            platform: str
+
+        common: _CommonKwargs = {"name": spec.name, "platform": spec.platform}
 
         if spec.mode == "forward_ws":
             opts = spec.options

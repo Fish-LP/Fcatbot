@@ -72,13 +72,19 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Coroutine, Dict, List, Optional, TypeVar
 
 from fcatbot.kernel.args import ArgParseError, CommandArgs
 from fcatbot.kernel.commands import CommandContext, console_command
 from fcatbot.kernel.permissions import LuckPermsAdapter
 
+if TYPE_CHECKING:
+    from luckperms import LuckPermsManager
+    from luckperms.webeditor.session import WebEditorSession
+
 log = logging.getLogger("fcatbot.lp")
+T = TypeVar("T")
+
 
 # ---------------------------------------------------------------------------
 # 权限节点（官方风格，https://luckperms.net/wiki/Permissions）
@@ -246,7 +252,7 @@ class _PlainFormatter:
     """纯文本格式化（控制台 / 聊天消息通用）。"""
 
     @staticmethod
-    def info(manager: Any) -> str:
+    def info(manager: "LuckPermsManager") -> str:
         data_dir = getattr(manager, "_data_dir", "?")
         return (
             f"[lp] 数据目录: {data_dir}\n"
@@ -308,7 +314,7 @@ class _PlainFormatter:
         return f"[lp] {holder_id}: {node} → {'允许' if result else '拒绝'}{suffix}"
 
     @staticmethod
-    def tree(holder_id: str, manager: Any, depth: int = 5) -> str:
+    def tree(holder_id: str, manager: "LuckPermsManager", depth: int = 5) -> str:
         user = manager.get_user(holder_id)
         group = manager.get_group(holder_id)
         target = user or group
@@ -900,7 +906,7 @@ class LuckPermsCommands:
 
     # ==================== 用户/组信息 ====================
 
-    def _user_info(self, manager: Any, user_id: str) -> str:
+    def _user_info(self, manager: "LuckPermsManager", user_id: str) -> str:
         user = manager.get_user(user_id)
         if user is None:
             has_default = manager.get_group("default") is not None
@@ -908,13 +914,15 @@ class LuckPermsCommands:
             return f"[lp] 用户 {user_id}: 未持久化（游客）{inherits}"
         return _PlainFormatter.user_info(user)
 
-    def _group_info(self, manager: Any, name: str) -> str:
+    def _group_info(self, manager: "LuckPermsManager", name: str) -> str:
         group = manager.get_group(name)
         if group is None:
             return f"[lp] 组 '{name}' 不存在"
         return _PlainFormatter.group_info(group)
 
-    def _format_parent_info(self, manager: Any, holder_id: str, kind: str) -> str:
+    def _format_parent_info(
+        self, manager: "LuckPermsManager", holder_id: str, kind: str
+    ) -> str:
         """父组视图: 用户为直连列表；组为 BFS 继承链。"""
         if kind == "user":
             user = manager.get_user(holder_id)
@@ -951,7 +959,9 @@ class LuckPermsCommands:
             queue.extend((parent, depth + 1) for parent in parent_group.parents)
         return "\n".join(lines)
 
-    def _format_meta_info(self, manager: Any, holder_id: str, kind: str) -> str:
+    def _format_meta_info(
+        self, manager: "LuckPermsManager", holder_id: str, kind: str
+    ) -> str:
         holder = (
             manager.get_user(holder_id)
             if kind == "user"
@@ -971,7 +981,9 @@ class LuckPermsCommands:
             lines.append("  (无)")
         return "\n".join(lines)
 
-    def _format_permission_info(self, manager: Any, holder_id: str, kind: str) -> str:
+    def _format_permission_info(
+        self, manager: "LuckPermsManager", holder_id: str, kind: str
+    ) -> str:
         holder = (
             manager.get_user(holder_id)
             if kind == "user"
@@ -1002,7 +1014,7 @@ class LuckPermsCommands:
 
     def _handle_permission(
         self,
-        manager: Any,
+        manager: "LuckPermsManager",
         holder_id: str,
         args: List[str],
         *,
@@ -1123,7 +1135,7 @@ class LuckPermsCommands:
 
     def _add_node(
         self,
-        manager: Any,
+        manager: "LuckPermsManager",
         kind: str,
         holder_id: str,
         node: str,
@@ -1143,14 +1155,18 @@ class LuckPermsCommands:
         from luckperms.models import Node  # 软依赖: 仅组临时权限需要
 
         group = manager.get_group(holder_id)
-        group.add_node(Node(node, value, context or {}, expiry=time.time() + duration))
+        assert group
+        node_context: Dict[str, List[str]] = {
+            k: [v] for k, v in (context or {}).items()
+        }
+        group.add_node(Node(node, value, node_context, expiry=time.time() + duration))
         manager.save_all()
 
     # ==================== 父组操作（用户/组共用） ====================
 
     def _handle_parent(
         self,
-        manager: Any,
+        manager: "LuckPermsManager",
         holder_id: str,
         args: List[str],
         *,
@@ -1213,14 +1229,22 @@ class LuckPermsCommands:
             err = self._authorize(context, f"luckperms.{kind}.parent.set")
             if err:
                 return err
+
             if kind == "user":
                 self._ensure_user(manager, holder_id)
                 holder = manager.get_user(holder_id)
+            else:
+                holder = manager.get_group(holder_id)
+
+            if holder is None:
+                return f"[lp] {kind} '{holder_id}' 不存在"
+
             for existing in list(holder.parents):
                 if existing != target:
                     holder.remove_parent(existing)
             holder.add_parent(target)
             manager.save_all()
+
             if kind == "user":
                 return f"[lp] {label}: 组已设为 {target}"
             return f"[lp] {label}: 继承组已设为 {target}"
@@ -1240,7 +1264,7 @@ class LuckPermsCommands:
 
     def _handle_meta(
         self,
-        manager: Any,
+        manager: "LuckPermsManager",
         holder_id: str,
         args: List[str],
         *,
@@ -1293,7 +1317,7 @@ class LuckPermsCommands:
     # ==================== 轨道晋升 ====================
 
     def _user_track(
-        self, manager: Any, user_id: str, params: List[str], *, up: bool
+        self, manager: "LuckPermsManager", user_id: str, params: List[str], *, up: bool
     ) -> str:
         command = "promote" if up else "demote"
         if not params:
@@ -1314,7 +1338,9 @@ class LuckPermsCommands:
             return f"[lp] {user_id}: 已在轨道 '{track_name}' 的最高级"
         return f"[lp] {user_id}: 已移出轨道（或不在此轨道上）"
 
-    def _showtracks(self, manager: Any, holder_id: str, *, kind: str) -> str:
+    def _showtracks(
+        self, manager: "LuckPermsManager", holder_id: str, *, kind: str
+    ) -> str:
         holder = (
             manager.get_user(holder_id)
             if kind == "user"
@@ -1374,20 +1400,28 @@ class LuckPermsCommands:
         chain = " → ".join(group_names) if group_names else "(空)"
         return f"[lp] 已创建轨道 {name}: {chain}"
 
-    def _group_setweight(self, manager: Any, name: str, params: List[str]) -> str:
+    def _group_setweight(
+        self, manager: "LuckPermsManager", name: str, params: List[str]
+    ) -> str:
         if not params:
             return f"[lp] 用法: lp group {name} setweight <权重>"
         if not params[0].lstrip("-").isdigit():
             return f"[lp] 权重必须是整数: {params[0]}"
         group = manager.get_group(name)
+        if not group:
+            return f"[lp] 组不存在: {name}"
         group.weight = int(params[0])
         manager.save_all()
         return f"[lp] group {name}: 权重已设为 {group.weight}"
 
-    def _group_setdisplayname(self, manager: Any, name: str, params: List[str]) -> str:
+    def _group_setdisplayname(
+        self, manager: "LuckPermsManager", name: str, params: List[str]
+    ) -> str:
         if not params:
             return f"[lp] 用法: lp group {name} setdisplayname <显示名>"
         group = manager.get_group(name)
+        if not group:
+            return f"[lp] 组不存在: {name}"
         group.display_name = " ".join(params)
         manager.save_all()
         return f"[lp] group {name}: 显示名已设为 {group.display_name}"
@@ -1396,7 +1430,7 @@ class LuckPermsCommands:
 
     def _check_with_verbose(
         self,
-        manager: Any,
+        manager: "LuckPermsManager",
         user_id: str,
         node: str,
         context: Optional[Dict[str, str]] = None,
@@ -1427,7 +1461,7 @@ class LuckPermsCommands:
 
     def _check_group_with_verbose(
         self,
-        manager: Any,
+        manager: "LuckPermsManager",
         group_name: str,
         node: str,
         context: Optional[Dict[str, str]] = None,
@@ -1513,7 +1547,7 @@ class LuckPermsCommands:
 
     # ==================== 后端访问 ====================
 
-    def _manager(self) -> Any | None:
+    def _manager(self) -> "LuckPermsManager | None":
         """返回 luckperms 管理面；当前后端不是 luckperms 时返回 None。"""
         adapter = self._app._permissions
         if not isinstance(adapter, LuckPermsAdapter):
@@ -1532,13 +1566,13 @@ class LuckPermsCommands:
         )
 
     @staticmethod
-    def _ensure_user(manager: Any, user_id: str) -> None:
+    def _ensure_user(manager: "LuckPermsManager", user_id: str) -> None:
         if manager.get_user(user_id) is None:
             manager.create_user(user_id, user_id)
 
     # ==================== Web Editor ====================
 
-    def _spawn(self, coro: Any) -> asyncio.Task:
+    def _spawn(self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
         """把耗时操作移出事件分发（ADR-0004）；句柄挂在本实例上防 GC。
 
         M3 起改由任务作用域（PluginScope 同机制）接管生命周期。
@@ -1548,14 +1582,14 @@ class LuckPermsCommands:
         task.add_done_callback(self._tasks.discard)
         return task
 
-    def _webeditor(self) -> Any:
+    def _webeditor(self) -> "WebEditorSession":
         if self._webeditor_session is None:
             if self._manager() is None:
                 raise RuntimeError("当前权限后端不是 luckperms")
             self._webeditor_session = self._create_webeditor_session()
         return self._webeditor_session
 
-    def _create_webeditor_session(self) -> Any:
+    def _create_webeditor_session(self) -> "WebEditorSession":
         """创建 Web Editor 会话（测试可替换本方法以隔离网络）。"""
         from luckperms.webeditor.session import WebEditorSession  # 软依赖
 

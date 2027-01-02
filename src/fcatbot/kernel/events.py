@@ -31,7 +31,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Callable, ClassVar
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, cast
 
 from fcatbot.kernel.hooks import invoke
 
@@ -469,14 +469,14 @@ class EventBus:
 
     # ---------- 发布 ----------
 
-    async def publish(self, event: "Event | object") -> Event:
+    async def publish[E: Event[Any]](self, event: E) -> E:
         """发布事件并**等待分发完成后返回事件本身**。
 
         在事件处理器内调用时（嵌套发布）自动内联展开，避免死锁（ADR-0004）。
         """
         if self._closed:
             raise RuntimeError("EventBus is closed")
-        ev = self._ensure_event(event)
+        ev = cast(E, self._ensure_event(event))
         subs = self._resolve(ev)
         if not subs:
             return ev
@@ -490,14 +490,14 @@ class EventBus:
         await waiter
         return ev
 
-    def publish_nowait(self, event: "Event | object") -> Event:
+    def publish_nowait[E: Event[Any]](self, event: E) -> E:
         """仅入队、立即返回（不保证分发完成）。
 
         队列满时丢弃事件并记录警告——需要可靠投递时使用 ``await publish(...)``。
         """
         if self._closed:
             raise RuntimeError("EventBus is closed")
-        ev = self._ensure_event(event)
+        ev = cast(E, self._ensure_event(event))
         subs = self._resolve(ev)
         if not subs:
             return ev
