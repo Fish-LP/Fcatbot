@@ -76,7 +76,7 @@ from fcatbot.kernel.userdata import UserDataStore, default_merge_strategy
 from fcatbot.tools.client import APIClient, ApiRequest
 from fcatbot.utils.unixargs import ArgParseError, ParsedArgs, UnixParser, parse_unix
 
-__version__ = "5.0.0"
+__version__ = "5.0.1"
 
 __all__ = [
     # 版本
